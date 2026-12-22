@@ -27,6 +27,8 @@
      POST /pm   { do:'hi'|'list'|'n'|'read'|'send'|'block'|'unblock'|'set'|'report', e, k, ... }   ✉️ owner-to-owner messages
                                          (e + k = the SB Alerts sign-in; the bot checks it with Tournament Central through the BOT
                                          service binding). { do:'reports'|'report-done', mk } = Slip's mod key: reported chats.
+     GET  /want                          📣 "I could use some SBSN right now" (Dec 22): is Twitch live, how many are asking, and when people ask
+     POST /want { v, from }              one ask per person every 2 hours, only while Twitch is off
      POST /club { do:'lread' }  💬 league community chat + every series' chirps, public; { do:'lme'|'lpost'|'ldel'|'lrx', e, k, x|s|em } = any league rep
      (cread/cme/chirp/cdel/crx take mu: 'CityA|CityB' instead of sid for a 📜 Matchup HQ rivalry board that never resets)
      POST /club { do:'cread', sid, s }   🗣 Series HQ chirp board, public read; { do:'cme'|'chirp'|'cdel'|'crx', e, k, sid, x|s|em } = the two teams' reps
@@ -77,6 +79,10 @@ async function twitchNow() {
     return { live: !!st, n: st ? Number(st.viewersCount) || 0 : -1, fol: u.followers && Number.isFinite(u.followers.totalCount) ? u.followers.totalCount : null, title: st ? String(st.title || '').slice(0, 140) : '', since: st ? Date.parse(st.createdAt) || 0 : 0, sid: st ? String(st.id) : '' };
   } catch (e) { return null; }
 }
+// 📣 "I could use some SBSN right now": an ask counts for 2 hours; the when-chart covers 8 weeks; 3 at once = tell Slip
+const WANT_MS = 2 * 3600e3, WANT_DAYS = 56, WANT_TELL = 3, WANT_FROM = ['hill', 'farm', 'tourney', 'kit', 'site'];
+const ET_FMT = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit' });
+function etSlot(t) { const p = {}; for (const x of ET_FMT.formatToParts(new Date(t))) p[x.type] = x.value; return { w: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday), h: Number(p.hour) % 24, d: p.year + '-' + p.month + '-' + p.day }; }
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
 export class SbsnLive extends DurableObject {
@@ -753,7 +759,60 @@ export class SbsnLive extends DurableObject {
     }
     return J({ ok: true, id, r: view(id, X.r, o.v) });
   }
+  // 📣 /want (its own object, "want"): Slip, Dec 22: 'a "request a SBSN broadcast button" where folks can tell me when they
+  // want twitch to be live and it isn't. Gauge when folks wanna watch.' One ask per person every 2 hours, only while Twitch is
+  // off. Kept in storage: 'w:<UTC day>' = [[time, person, where from]] for 400 days. The person is a random id their own
+  // browser made up, and it never leaves here. At 3 people asking at once the bot tells Slip (at most every 6 hours).
+  async wantLive() {   // Twitch live? true / false / null = couldn't tell; asked at most once a minute
+    const now = Date.now();
+    if (!this.wLv || now - this.wLv.t > 60000) { const tw = await twitchNow(); this.wLv = { t: now, live: tw ? tw.live : null }; }
+    return this.wLv.live;
+  }
+  async wantRows(days) {
+    const now = Date.now(), keys = []; for (let i = days; i >= 0; i--) keys.push('w:' + vDay(now - i * 864e5));
+    const R = []; for (const L of (await this.ctx.storage.get(keys)).values()) R.push(...L);
+    return R.sort((a, b) => a[0] - b[0]);
+  }
+  async wantOut(live, R) {
+    const now = Date.now(), near = new Set(R.filter((r) => now - r[0] < WANT_MS).map((r) => r[1])), today = etSlot(now).d;
+    const heat = Array.from({ length: 7 }, () => Array(24).fill(0)), from = {}, who = new Set(), td = new Set();   // heat[0 = Sunday][hour, Eastern]
+    const by = {}, daily = [], d0 = R.length ? etSlot(R[0][0]).d : today;   // daily = [Eastern day, people who asked], 15 days, today last; null before the first ask
+    for (const [t, v, f] of R) { const e = etSlot(t); (by[e.d] = by[e.d] || new Set()).add(v); heat[e.w][e.h]++; from[f] = (from[f] || 0) + 1; who.add(v); if (e.d === today) td.add(v); }
+    const noon = Date.parse(today + 'T17:00:00Z'); for (let i = 14; i >= 0; i--) { const d = etSlot(noon - i * 864e5).d; daily.push([d, d < d0 ? null : by[d] ? by[d].size : 0]); }
+    return { ok: true, live, daily, now: near.size, today: td.size, asks: R.length, people: who.size, days: WANT_DAYS, heat, from, last: R.length ? R[R.length - 1][0] : 0, t: now };
+  }
+  async want(req) {
+    const S = this.ctx.storage, now = Date.now(), J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json' } });
+    const live = await this.wantLive();
+    if (req.method !== 'POST') return J(await this.wantOut(live, await this.wantRows(WANT_DAYS)));
+    let o = null; try { o = await req.json(); } catch (_) {}
+    if (!o || !VID.test(o.v || '')) return J({ ok: false, error: 'Bad request.' }, 400);
+    const ip = req.headers.get('x-ip') || '?';
+    if (!this.limit('wp:' + ip, 20, 60000)) return J({ ok: false, error: 'Slow down a second and try again.' }, 429);
+    if (live) return J(Object.assign(await this.wantOut(live, await this.wantRows(WANT_DAYS)), { counted: false }));
+    const k = 'w:' + vDay(now), R0 = await this.wantRows(1);
+    let counted = false;
+    if (!R0.some((r) => r[1] === o.v && now - r[0] < WANT_MS)) {
+      if (!this.limit('wi:' + ip, 4, WANT_MS)) return J({ ok: false, error: 'That\'s a lot of asks from one place. Try again later.' }, 429);   // a household, not a crowd
+      const L = (await S.get(k)) || []; if (L.length >= 2000) return J({ ok: false, error: 'Full for today.' }, 429);
+      L.push([now, o.v, WANT_FROM.indexOf(o.from) >= 0 ? o.from : 'site']); await S.put(k, L); counted = true;
+      const old = await S.list({ prefix: 'w:', end: 'w:' + vDay(now - 400 * 864e5), limit: 100 }); if (old.size) await S.delete([...old.keys()]);
+    }
+    const W = await this.wantOut(live, await this.wantRows(WANT_DAYS));
+    if (counted && W.now >= WANT_TELL && now - ((await S.get('told')) || 0) > 6 * 3600e3) {
+      await S.put('told', now); if (!(await this.wantTell(W))) await S.delete('told');   // didn't go through: the next ask tries again
+    }
+    return J(Object.assign(W, { counted }));
+  }
+  async wantTell(W) {   // the bot's Discord heads-up, over the BOT service binding (3 s at most)
+    if (!this.env || !this.env.BOT) return false;
+    try {
+      const r = await Promise.race([this.env.BOT.fetch('https://smallball-bot/sbsn/want', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ now: W.now, today: W.today }) }), new Promise((ok) => setTimeout(ok, 3000))]);
+      return !!(r && r.ok);
+    } catch (_) { return false; }
+  }
   async fetch(req) {
+    if (new URL(req.url).pathname === '/want') return this.want(req);
     if (new URL(req.url).pathname === '/sbrx') return this.sbrx(req);
     if (new URL(req.url).pathname === '/room') return this.room(req);
     if (new URL(req.url).pathname === '/views') return this.views(req);
@@ -795,6 +854,18 @@ export default {
       const hit = await cache.match(ck); if (hit) return hit;
       const r = await stub.fetch('https://relay/views' + url.search);
       const res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=60' });
+      if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
+      return res;
+    }
+    if (url.pathname === '/want') {   // 📣 "I could use some SBSN right now": its own object ("want"); GETs cached 20 s per Cloudflare location
+      const stub = relay(env, 'want'); if (!stub) return out({ error: 'The Durable Object binding is missing.' }, 503);
+      if (req.method === 'POST') {
+        if (Number(req.headers.get('content-length') || 0) > 512) return out({ error: 'Too big.' }, 413);
+        const r = await stub.fetch('https://relay/want', { method: 'POST', headers: { 'x-ip': req.headers.get('cf-connecting-ip') || '?' }, body: (await req.text()).slice(0, 512) });
+        return out(await r.text(), r.status, { 'cache-control': 'no-store' });
+      }
+      const cache = caches.default, ck = new Request(url.origin + '/want'), hit = await cache.match(ck); if (hit) return hit;
+      const r = await stub.fetch('https://relay/want'), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=20' });
       if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
       return res;
     }
