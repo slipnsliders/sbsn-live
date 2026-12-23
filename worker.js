@@ -39,6 +39,7 @@
                                          { mk, do:'teams'|'del'|'pin', t } = Slip's mod key.
      GET  /trade                         🔁 Collector Cards trade forum: cards up for trade, posts, the last trades (cached 10 s)
      GET  /trade?b=<binder>              what trades changed in a binder: { out: [card ids traded away], in: [cards traded in] }
+     POST /trade { key, do:'switch', off? } or { key, do:'mdel', id, r? }   admin key: pause or open trading; take down a post
      POST /trade { do:'me'|'name'|'up'|'down'|'post'|'reply'|'del'|'offer'|'accept'|'no'|'cancel', e, k, ... }   (e + k = SB Alerts sign-in)
                                          { mk, do:'del', id, r } = Slip's mod key: remove any post or reply.
      POST /room { do:'line', v, g, who, text, ck, k }   the booth's line (text only); GET /room?...&l=<lseq> answers ln: lines after lseq
@@ -856,6 +857,7 @@ export class SbsnLive extends DurableObject {
   // transaction, and who owns what is checked again inside it.
   //   own:<card> = { to, orig, card, at, tid }     in:<binder>:<card> = card     out:<binder>:<card> = 1
   //   l:<card> = up for trade     o:<id> = offer     p:<id> = post (with replies)     t:<time>:<id> = finished trade, for good
+  //   off = 1 while Benton has trading paused (cards/fixes/): nothing can be offered or swapped; binders keep the trades already made
   //   n:<binder> = name on the forum (nk:<name> = whose it is)     log:<id> = record lines the bot hasn't saved yet
   // A card's id is its serial + the moment it was made: <mint>-<ms in base 36>. Never an email anywhere in here except 'ok:'.
   tCid(c) { const m = Number(c && c.mint), t = Date.parse((c && c.at) || ''); return m > 0 && t > 0 ? m + '-' + t.toString(36) : ''; }
@@ -902,7 +904,7 @@ export class SbsnLive extends DurableObject {
       const P = [...(await S.list({ prefix: 'p:' })).values()].filter((x) => now - x.at < 30 * DAY).sort((x, y) => y.up - x.up).slice(0, 100);
       const T = [...(await S.list({ prefix: 't:', reverse: true, limit: 30 })).values()];
       for (const id of new Set([...L.map((x) => x.who), ...P.flatMap((x) => [x.who, ...x.re.map((r) => r.who)]), ...T.flatMap((x) => [x.a, x.b])])) names[id] = await nameOf(id);
-      return J({ ok: true, now, list: L, posts: P, done: T, names });
+      return J({ ok: true, now, list: L, posts: P, done: T, names, off: !!(await S.get('off')) });
     }
     let o = null; try { o = await req.json(); } catch (_) {}
     if (!o || typeof o !== 'object') return J({ ok: false, error: 'Bad request.' }, 400);
@@ -911,6 +913,13 @@ export class SbsnLive extends DurableObject {
       if (!(await modOk(o.mk))) return J({ ok: false, error: 'Not a mod.' }, 403);
       const P = await S.get('p:' + o.id); if (!P || o.do !== 'del') return J({ ok: false, error: 'That post is gone.' });
       if (o.r) { P.re = P.re.filter((r) => r.id !== o.r); await S.put('p:' + P.id, P); } else await S.delete('p:' + P.id);
+      return J({ ok: true });
+    }
+    if (o.do === 'switch' || o.do === 'mdel') {   // 🛡 the admin page (cards/fixes/): the bot checks its admin key
+      if (!this.limit('ta:' + ip, 20, 60000)) return J({ ok: false, error: 'Slow down a little.' }, 429);
+      const r = await this.tBot('/cards/trade', { do: 'admin', key: String(o.key || '').slice(0, 200) }); if (!r || !r.ok) return J({ ok: false, error: r ? 'Wrong key.' : 'The bot didn\'t answer. Try again.' }, 403);
+      if (o.do === 'switch') { if (o.off === true) await S.put('off', 1); else if (o.off === false) await S.delete('off'); return J({ ok: true, off: !!(await S.get('off')) }); }
+      const P = await S.get('p:' + String(o.id || '')); if (P && o.r) { P.re = P.re.filter((x) => x.id !== o.r); await S.put('p:' + P.id, P); } else if (P) await S.delete('p:' + P.id);
       return J({ ok: true });
     }
     const A = await this.pmAuth(o); if (A.err) return J({ ok: false, error: A.err, out: !!A.out });
@@ -928,6 +937,8 @@ export class SbsnLive extends DurableObject {
       return J({ ok: true, me, clubs: A.clubs || [], name: (await S.get('n:' + me)) || '', cards: [...M].map(([k, c]) => Object.assign({}, c, { cid: k, no: this.tNo(c) || undefined })), cap: Number(B.cap) || 0, up, offers: O, names });
     };
     if (o.do === 'me') { const r = await mineOut(); await this.tFlush(); return r; }
+    const PAUSED = 'Trading is paused right now. Your cards and offers are safe.';
+    if (!['down', 'del', 'no', 'cancel'].includes(o.do) && await S.get('off')) return no(PAUSED);
     if (!this.limit('tw:' + me, 60, 10 * 60000)) return no('That\'s a lot of taps. Wait a few minutes.');
     if (o.do === 'name') { const w = await words(o.x, 20, true); if (w.why) return no(w.why); if (w.t.length < 2) return no('Pick a name with at least 2 letters.'); 
       const key = (x) => 'nk:' + x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''), had = await S.get('n:' + me), own = await S.get(key(w.t));   // one name per collector, so nobody can pose as someone else
@@ -985,6 +996,7 @@ export class SbsnLive extends DurableObject {
       const O = await S.get('o:' + String(o.id || '')); if (!O || O.b !== me || !live(O)) return no('That offer is already closed.');
       const [BA, BB] = await Promise.all([base(O.a), base(O.b)]); if (!BA || !BB) return no(BUSY);
       const r = await S.transaction(async (T) => {
+        if (await T.get('off')) return { error: PAUSED };
         const F = await T.get('o:' + O.id); if (!F || !live(F)) return { error: 'That offer is already closed.' };
         const MA = await this.tHas(F.a, BA, T), MB = await this.tHas(F.b, BB, T);
         if (F.give.some((c) => !MA.has(c.cid)) || F.get.some((c) => !MB.has(c.cid))) { F.st = 'void'; F.end = now; await T.put('o:' + F.id, F); return { error: 'One of those cards has already been traded, so this offer is closed.' }; }
