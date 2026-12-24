@@ -1115,6 +1115,7 @@ export class SbsnLive extends DurableObject {
         const M = await this.tHas(me, B, T), C = k10.map((k) => M.get(k)); if (C.some((c) => !c)) return { error: 'One of those cards isn\'t in your binder any more.' };
         if (C.some((c) => c.limbo)) return { error: 'The elves still have one of those cards.' };
         if (C.some((c) => this.tOpen(c))) return { error: 'One of those cards is still filling in from its tournament.' };
+        if (C.some((c) => c.car)) return { error: 'Career cards can\'t be turned in. You can still trade them.' };   // 🗂 anyone can rip those packs every day
         if (C.some((c) => c.kind || c.par || c.one)) return { error: 'Only regular player cards can be turned in.' };
         const H = await this.tHeld(me, T, live); if (k10.some((k) => H.has(k))) return { error: 'One of those cards is up for trade or in an open offer. Take it down first.' };
         const id = nid(), at = Date.now();
