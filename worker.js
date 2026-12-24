@@ -894,7 +894,8 @@ export class SbsnLive extends DurableObject {
   //   n:<binder> = name on the forum (nk:<name> = whose it is)     log:<id> = record lines the bot hasn't saved yet
   // A card's id is its serial + the moment it was made: <mint>-<ms in base 36>. Never an email anywhere in here except 'ok:'.
   tCid(c) { const m = Number(c && c.mint), t = Date.parse((c && c.at) || ''); return m > 0 && t > 0 ? m + '-' + t.toString(36) : ''; }
-  tNo(c) { return !c || c.kind === 'gift' ? 'Gift cards can\'t be traded.' : c.limbo ? 'The elves still have this card. He\'s swapped or back home within a day.' : this.tOpen(c) ? 'This card is still filling in. It can be traded once your club\'s tournament run is over.' : !this.tCid(c) ? 'That card has no serial number yet, so it can\'t be traded.' : ''; }
+  tNo(c) { return !c || c.kind === 'gift' ? 'Gift cards can\'t be traded.' : c.limbo ? 'The elves still have this card. He\'s swapped or back home within a day.' : this.tItem(c) ? 'Put this card\'s item in your Hill bag first. After that it can be traded.' : this.tOpen(c) ? 'This card is still filling in. It can be traded once your club\'s tournament run is over.' : !this.tCid(c) ? 'That card has no serial number yet, so it can\'t be traded.' : ''; }
+  tItem(c) { return !!(c && c.kind === 'hitem' && !c.used); }   // 🎒 a Hill item card whose real item is still waiting (Benton, Dec 24: no trades until it's used)
   tOpen(c) { return !!(c && (c.kind === 'tph' || (c.tf && !c.tf.lock))); }   // 🎟 a tournament mini pack card whose man can still change
   tFree(c) { return !!(c && (c.kind === 'gift' || c.par === 'one' || c.one || c.box)); }   // takes no binder room (box = the extras box of a full binder)
   tCap(B) { return Number(B.capAt) > Date.now() ? 0 : Number(B.cap) || 0; }   // 0 = no limit (yet)
@@ -1216,6 +1217,7 @@ export class SbsnLive extends DurableObject {
         const F = await T.get('o:' + O.id); if (!F || !live(F)) return { error: 'That offer is already closed.' };
         const MA = await this.tHas(F.a, BA, T), MB = await this.tHas(F.b, BB, T);
         if (F.give.some((c) => !MA.has(c.cid)) || F.get.some((c) => !MB.has(c.cid))) { F.st = 'void'; F.end = now; await T.put('o:' + F.id, F); return { error: 'One of those cards has already been traded, so this offer is closed.' }; }
+        if (F.give.some((c) => this.tItem(MA.get(c.cid))) || F.get.some((c) => this.tItem(MB.get(c.cid)))) return { error: 'A Hill item card in this trade hasn\'t been used yet. Its item goes in the owner\'s Hill bag first.' };
         for (const [M, B, lose, gain, who] of [[MA, BA, F.give, F.get, 'Their'], [MB, BB, F.get, F.give, 'Your']]) {   // binder room: only a trade that adds cards can be refused
           const cap = this.tCap(B), was = [...M.values()].filter((c) => !this.tFree(c)).length, n = was - lose.filter((c) => !this.tFree(c)).length + gain.filter((c) => !this.tFree(c)).length;
           if (cap && n > was && n > cap) return { error: who + ' binder doesn\'t have room for this trade.' };
