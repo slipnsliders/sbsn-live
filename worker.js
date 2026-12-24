@@ -898,7 +898,7 @@ export class SbsnLive extends DurableObject {
   tNo(c) { return !c || c.kind === 'gift' ? 'Gift cards can\'t be traded.' : c.limbo ? 'The elves still have this card. He\'s swapped or back home within a day.' : this.tItem(c) ? 'Put this card\'s item in your Hill bag first. After that it can be traded.' : this.tOpen(c) ? 'This card is still filling in. It can be traded once your club\'s tournament run is over.' : !this.tCid(c) ? 'That card has no serial number yet, so it can\'t be traded.' : ''; }
   tItem(c) { return !!(c && c.kind === 'hitem' && !c.used); }   // 🎒 a Hill item card whose real item is still waiting (Benton, Dec 24: no trades until it's used)
   tOpen(c) { return !!(c && (c.kind === 'tph' || (c.tf && !c.tf.lock))); }   // 🎟 a tournament mini pack card whose man can still change
-  tFree(c) { return !!(c && (c.kind === 'gift' || c.par === 'one' || c.one || c.box)); }   // takes no binder room (box = the extras box of a full binder)
+  tFree(c) { return !!(c && (c.kind === 'gift' || c.par === 'one' || c.one || c.box || c.car)); }   // takes no binder room (box = the extras box of a full binder, car = a Career card, in its own album)
   tCap(B) { return Number(B.capAt) > Date.now() ? 0 : Number(B.cap) || 0; }   // 0 = no limit (yet)
   async tBot(path, body) {   // null = the bot didn't answer
     try {
