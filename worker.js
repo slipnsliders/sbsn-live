@@ -115,6 +115,7 @@ const RIP_BIG = (c) => (c.g === 'dt' ? 5 : c.par === 'hawt' ? 4 : c.kind === 'gi
 const RIP_RANK = (c) => RIP_BIG(c) * 100 + (c.par === 'star' ? 60 : c.par === 'gold' ? 40 : c.par === 'holo' ? 30 : c.kind === 'tour' ? 28 : c.kind === 'leg' ? 25 : c.kind === 'bat' ? 22 : c.vis ? 20 : c.par === 'sweater' ? 14 : c.par === 'dog' ? 12 : c.par === 'ref' ? 10 : 0);
 const RIP_LINES = ['Look what I pulled!', 'Best card in my binder', 'Not for trade. Ever.', 'Make me an offer', 'My favorite player', 'Merry Christmas, SmallBall!'];
 const RIP_RX = ['🔥', '😱'];
+const CARD_RX = ['🔥', '💀', '⚾', '😱', '🐐', '🌭'];   // what anybody can put on a card (Benton, Dec 24: "reactions like fire and dead and baseballs")
 const RIP_RETRY = [0, 12, 35, 70, 110, 170, 240].map((x) => x * 1000);   // the bot's binder can take a minute to show a new pack everywhere
 const RIP_SEASON = 486;   // whose packs folder on the website has every club's name (only for somebody without a card of their own club)
 const RIP_VOTE = [Date.parse('2026-12-25T17:00:00Z'), Date.parse('2026-12-26T03:00:00Z')];   // Pull of the Party: Christmas Day, noon to 10 PM Eastern
@@ -1009,8 +1010,38 @@ export class SbsnLive extends DurableObject {
   }
   async tPosts(S) {   // the cards feed, newest activity first. gone = its owner has traded the card away since; ask = you can make an offer for it
     const now = Date.now(), P = [...(await S.list({ prefix: 'p:' })).values()].filter((x) => now - x.at < 30 * 864e5).sort((x, y) => y.up - x.up).slice(0, 100), out = [];
-    for (const p of P) { const y = Object.assign({}, p, { lk: (p.lk || []).length }); if (p.c) { const own = await S.get('own:' + p.cid); if (own && own.to !== p.who) y.gone = 1; else if (!this.tNo(p.c) && (await S.get('l:' + p.cid) || !(await S.get('hide:' + p.who)))) y.ask = 1; } out.push(y); }
+    for (const p of P) { const y = Object.assign({}, p, { lk: (p.lk || []).length }); if (p.c) { if (p.t === 'say') { out.push(y); continue; } const own = await S.get('own:' + p.cid); if (own && own.to !== p.who) y.gone = 1; else if (!this.tNo(p.c) && (await S.get('l:' + p.cid) || !(await S.get('hide:' + p.who)))) y.ask = 1; } out.push(y); }
     return out;
+  }
+  // 🃏 One card's whole story (Benton, Dec 24: "Card history and provenance (start tracking that) and then reactions"): who pulled it and from
+  // which pack (the bot's permanent card record), every move since, who has it now, its reactions and what people said about it.
+  // Somebody who turned their pulls off, or only trades the cards they put up, has no name here.
+  //   rx:<card> = { n: { emoji: count }, v: { visitor: [emoji] } }
+  async tHist(k) {   // the bot's record of a card, kept 60 s
+    const M = this.tHx = this.tHx || new Map(), had = M.get(k), now = Date.now(); if (had && now - had.t < 60000) return had.r;
+    const r = await this.tBot('/cards/trade', { do: 'hist', c: k }); if (!r || !r.ok) return had ? had.r : null;
+    if (M.size > 500) M.clear(); M.set(k, { t: now, r }); return r;
+  }
+  async tCard(k) {   // { c: the card, who: its binder, own, hist }; gone: turned in; soon: still wrapped; null = no such card, or the bot didn't answer
+    const S = this.ctx.storage, own = await S.get('own:' + k), hist = await this.tHist(k); if (!hist) return null;
+    let who = own ? own.to : hist.pull && hist.pull.who; if (who === 'retired') return { gone: 1, own, hist };
+    if (!who || /^0+$/.test(who)) { const I = await this.tIndex(); who = ''; if (I) for (const L of I.M.values()) { const x = L.find((y) => y.k === k); if (x) { who = x.b; break; } } if (!who) return null; }
+    const B = await this.tBase(who); if (!B) return null; const c = (await this.tHas(who, B, S)).get(k); if (!c || c.kind === 'wrap') return null;
+    return c.limbo || this.tOpen(c) ? { soon: 1, who, own, hist } : { c, who, own, hist };
+  }
+  async tStory(k) {
+    const S = this.ctx.storage, X = await this.tCard(k); if (!X) return null; if (X.soon) return { ok: true, id: k, soon: true };
+    if (X.c && X.c.kind === 'gift') return { ok: true, id: k, gift: true, now: Date.now(), rx: ((await S.get('rx:' + k)) || { n: {} }).n };   // surprise cards: reactions only
+    const H = X.hist, P = H.pull, names = {}, ev = [];
+    const who = async (b) => { if (!b || /^0+$/.test(b) || b === 'retired') return null; if (!(b in names)) { let n = ''; if (!(await S.get('hide:' + b))) { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + b)).json(); n = j.off ? '' : (await S.get('n:' + b)) || j.name || 'Collector'; } catch (_) { n = (await S.get('n:' + b)) || 'Collector'; } } names[b] = n; } return names[b]; };
+    if (P) ev.push({ t: /^(grabs:|hot dog)/.test(P.src) ? 'made' : 'pull', at: P.at, src: String(P.src || '').split(':')[0], who: await who(P.who) });
+    const seen = new Set(); for (const r of H.rows || []) { const g = /^(grab|hot dog)/.test(r.src || ''), e = /^elf/.test(r.src || ''); seen.add(r.at); ev.push({ t: g ? 'grab' : e ? 'elf' : 'trade', at: r.at, from: g ? undefined : await who(r.from), who: await who(r.to) }); }
+    if (X.own && !seen.has(X.own.at) && X.own.to !== 'retired') ev.push({ t: /^(grab|hot dog)/.test(X.own.tid || '') ? 'grab' : /^elf/.test(X.own.tid || '') ? 'elf' : 'trade', at: X.own.at, who: await who(X.own.to) });   // a move the bot hasn't written down yet
+    if (X.gone) ev.push({ t: 'gone', at: X.own.at });
+    ev.sort((a, b) => a.at - b.at);
+    const L = X.who ? await S.get('l:' + k) : null, up = !!(L && L.who === X.who), n = X.who ? await who(X.who) : null, shy = !!(X.who && await S.get('hide:' + X.who)), R = await S.get('rx:' + k), posts = [], pn = {};
+    if (!(await S.get('talkoff'))) for (const p of await this.tPosts(S)) if (p.cid === k) { posts.push({ id: p.id, t: p.t, at: p.at, who: p.who, x: p.x, lk: p.lk, re: p.re }); for (const b of [p.who, ...p.re.map((r) => r.who)]) pn[b] = (await S.get('n:' + b)) || 'Collector'; }
+    return { ok: true, id: k, c: X.c ? Object.assign({}, X.c, { box: undefined, raw: undefined }) : null, ev, now: Date.now(), known: !!P, gone: X.gone || 0, up: up ? 1 : 0, x: up ? L.x || '' : '', has: n ? { id: X.who, name: n } : up ? { id: X.who, name: (await S.get('n:' + X.who)) || 'Collector' } : null, ask: X.c && !this.tNo(X.c) && (up || !shy) ? X.who : '', rx: (R && R.n) || {}, posts, names: pn };
   }
   async trade(req) {
     const S = this.ctx.storage, now = Date.now(), ip = req.headers.get('x-ip') || '?', DAY = 864e5;
@@ -1020,6 +1051,7 @@ export class SbsnLive extends DurableObject {
     const nameOf = async (id) => (await S.get('n:' + id)) || 'Collector';
     if (req.method !== 'POST') {
       const q = new URL(req.url).searchParams, b = bid(q.get('b')); if (b) return J(Object.assign({ ok: true }, await this.tMoves(b, S), q.get('held') ? { held: [...await this.tHeld(b, S, live)] } : {}));
+      const ck = ids([q.get('card') || ''])[0]; if (ck) { const s = /^\d+-[0-9a-z]+$/.test(ck) ? await this.tStory(ck) : null; return s ? J(s) : J({ ok: false, error: 'Couldn\'t find that card just now.' }, 404); }
       const cl = String(q.get('club') || '').replace(/\D/g, '').slice(0, 9); if (cl) { const w = await this.tWho(cl, S); return w ? J(Object.assign({ ok: true }, w)) : J({ ok: false, error: 'Couldn\'t look in the binders just now. Try again in a minute.' }, 503); }
       const talkOff = !!(await S.get('talkoff')), P = talkOff ? [] : await this.tPosts(S), names = {};
       if (q.get('feed')) { for (const id of new Set(P.flatMap((x) => [x.who, ...x.re.map((r) => r.who)]))) names[id] = await nameOf(id); return J({ ok: true, now, posts: P, names, off: !!(await S.get('off')), talkOff }); }   // just the cards feed
@@ -1036,6 +1068,17 @@ export class SbsnLive extends DurableObject {
       const P = await S.get('p:' + o.id); if (!P || o.do !== 'del') return J({ ok: false, error: 'That post is gone.' });
       if (o.r) { P.re = P.re.filter((r) => r.id !== o.r); await S.put('p:' + P.id, P); } else await S.delete('p:' + P.id);
       return J({ ok: true });
+    }
+    if (o.do === 'rx') {   // 🔥 on a card: no sign-in, like the reactions on the Rip Dashboard; one of each kind per browser, tap again to take it back
+      const k = ids([o.c])[0] || '', v = String(o.v || ''); if (!VID.test(v) || !CARD_RX.includes(o.e) || !/^\d+-[0-9a-z]+$/.test(k)) return J({ ok: false, error: 'Bad reaction.' }, 400);
+      if (!this.limit('cr:' + v, 30, 60000)) return J({ ok: false, error: 'Slow down a little.' }, 429);
+      if (!(await S.get('rx:' + k)) && !(await this.tCard(k))) return J({ ok: false, error: 'Couldn\'t find that card just now.' }, 404);
+      return S.transaction(async (T) => {
+        const R = (await T.get('rx:' + k)) || { n: {}, v: {} }, had = R.v[v] || [], on = o.on !== false; if (on === had.includes(o.e)) return J({ ok: true, rx: R.n });
+        if (on && !R.v[v] && (Object.keys(R.v).length >= 3000 || !this.limit('cn:' + ip + ':' + k, 6, DAY))) return J({ ok: false, error: 'That\'s a lot of reactions from one place.' }, 429);
+        const L = on ? had.concat(o.e) : had.filter((x) => x !== o.e); if (L.length) R.v[v] = L; else delete R.v[v]; R.n[o.e] = Math.max(0, (R.n[o.e] || 0) + (on ? 1 : -1)); if (!R.n[o.e]) delete R.n[o.e];
+        await T.put('rx:' + k, R); return J({ ok: true, rx: R.n });
+      });
     }
     if (o.do === 'switch' || o.do === 'mdel') {   // 🛡 the admin page (cards/fixes/): the bot checks its admin key
       if (!this.limit('ta:' + ip, 20, 60000)) return J({ ok: false, error: 'Slow down a little.' }, 429);
@@ -1097,10 +1140,11 @@ export class SbsnLive extends DurableObject {
       return S.transaction(async (T) => { const P = await T.get('p:' + String(o.id || '')); if (!P) return no('That post is gone.'); const L = (P.lk || []).filter((x) => x !== me); if (o.on !== false && L.length < 500) L.push(me); P.lk = L; await T.put('p:' + P.id, P); return J({ ok: true, lk: L.length }); });
     }
     if (o.do === 'post' || o.do === 'reply') {
-      const post = o.do === 'post', t = post && ['show', 'want', 'trade'].includes(o.t) ? o.t : '', k = post && o.c ? ids([o.c])[0] || '-' : '';
-      if ((t === 'trade' || t === 'show') && !k) return no('Pick a card from your binder first.'); if (t === 'want' && k) return no('A looking-for post is words only.');
-      const w = await words(o.x, post ? 280 : 200); if (w.why) return no(w.why); if (!w.t && !k) return no('Write something first.');
-      const B = k ? await base() : null; if (k && !B) return no(BUSY);
+      const post = o.do === 'post', t = post && ['show', 'want', 'trade', 'say'].includes(o.t) ? o.t : '', k = post && o.c ? ids([o.c])[0] || '-' : '';
+      if (t && t !== 'want' && !k) return no('Pick a card from your binder first.'); if (t === 'want' && k) return no('A looking-for post is words only.');
+      const w = await words(o.x, post ? 280 : 200); if (w.why) return no(w.why); if (!w.t && (!k || t === 'say')) return no('Write something first.');
+      const say = t === 'say' ? await this.tCard(k) : null; if (t === 'say' && !(say && say.c && say.c.kind !== 'gift')) return no('Couldn\'t find that card just now.');   // 💭 what I think of anybody's card
+      const B = k && !say ? await base() : null; if (k && !say && !B) return no(BUSY);
       if (post ? !this.limit('fa:' + me, 1, 20000) : !this.limit('fr:' + me, 1, 5000)) return no('One at a time. Try again in a few seconds.');
       if (!this.limit((post ? 'fp:' : 'fq:') + me, post ? 12 : 40, 3600e3)) return no('That\'s a lot of posts. Give it an hour.');
       return S.transaction(async (T) => {
@@ -1108,7 +1152,7 @@ export class SbsnLive extends DurableObject {
           const P = await T.get('p:' + String(o.id || '')); if (!P) return no('That post is gone.'); if (P.re.length >= 60) return no('That post is full. Start a new one.');
           P.re.push({ id: nid(), who: me, x: w.t, at: now }); P.up = now; await T.put('p:' + P.id, P); return J({ ok: true, id: P.id });
         }
-        const c = k ? (await this.tHas(me, B, T)).get(k) : null; if (k && (!c || c.limbo || c.kind === 'tph')) return no(c ? 'That card isn\'t ready to show yet.' : 'That card isn\'t in your binder.');
+        const c = say ? say.c : k ? (await this.tHas(me, B, T)).get(k) : null; if (k && (!c || c.limbo || c.kind === 'tph')) return no(c ? 'That card isn\'t ready to show yet.' : 'That card isn\'t in your binder.');
         if (t === 'trade') { const bad = await putUp(T, B, k, w.t.slice(0, 80)); if (bad) return no(bad); }
         const id = nid(); await T.put('p:' + id, Object.assign({ id, who: me, x: w.t, at: now, up: now, re: [] }, t ? { t } : {}, c ? { c: this.ripSlim(c), cid: k } : {}));
         const old = [...(await T.list({ prefix: 'p:' })).values()].filter((x) => x.who === me).sort((x, y) => y.up - x.up).slice(20); for (const x of old) await T.delete('p:' + x.id);   // each person's 20 liveliest posts stay (a new reply counts)
@@ -1543,7 +1587,7 @@ export class SbsnLive extends DurableObject {
     if (new URL(req.url).pathname === '/rips') return this.rips(req);
     if (new URL(req.url).pathname === '/grabs') return this.grabs(req);
     if (new URL(req.url).pathname === '/award') return this.award(req);
-    if (new URL(req.url).pathname === '/ripname') { const q = new URL(req.url).searchParams, b = String(q.get('b') || ''), s = (await this.ctx.storage.get('s:' + b)) || {}; return new Response(JSON.stringify({ name: s.off ? '' : s.name || (await this.ripNames())[b] || await this.ripOwn(b, q.get('c')) }), { headers: { 'content-type': 'application/json' } }); }
+    if (new URL(req.url).pathname === '/ripname') { const q = new URL(req.url).searchParams, b = String(q.get('b') || ''), s = (await this.ctx.storage.get('s:' + b)) || {}; return new Response(JSON.stringify({ off: s.off ? 1 : 0, name: s.off ? '' : s.name || (await this.ripNames())[b] || await this.ripOwn(b, q.get('c')) }), { headers: { 'content-type': 'application/json' } }); }
     if (new URL(req.url).pathname === '/trade') return this.trade(req);
     if (new URL(req.url).pathname === '/want') return this.want(req);
     if (new URL(req.url).pathname === '/sbrx') return this.sbrx(req);
@@ -1615,6 +1659,11 @@ export default {
       if (cl) {   // 🧩 who has this club's men: cached 30 s
         const cache = caches.default, ck = new Request(url.origin + '/trade?club=' + cl), hit = await cache.match(ck); if (hit) return hit;
         const r = await stub.fetch('https://relay/trade?club=' + cl), res = out(await r.text(), r.status, { 'cache-control': r.ok ? 'public, max-age=30' : 'no-store' }); if (r.ok) ctx.waitUntil(cache.put(ck, res.clone())); return res;
+      }
+      const cd = String(url.searchParams.get('card') || '').replace(/[^0-9a-z-]/g, '').slice(0, 24);
+      if (cd) {   // 🃏 one card's story: cached 10 s, unless the page has just changed something (&now=)
+        const cache = caches.default, ck = new Request(url.origin + '/trade?card=' + cd), hit = await cache.match(ck); if (hit && !url.searchParams.has('now')) return hit;
+        const r = await stub.fetch('https://relay/trade?card=' + cd), res = out(await r.text(), r.status, { 'cache-control': r.ok ? 'public, max-age=10' : 'no-store' }); if (r.ok) ctx.waitUntil(cache.put(ck, res.clone())); return res;
       }
       const fd = url.searchParams.has('feed') ? '?feed=1' : '';   // 💬 ?feed=1 = only the cards feed (posts), for pages that look often
       const cache = caches.default, ck = new Request(url.origin + '/trade' + fd), hit = await cache.match(ck); if (hit && !url.searchParams.has('now')) return hit;
