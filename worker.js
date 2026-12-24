@@ -41,7 +41,10 @@
      GET  /trade?b=<binder>              what trades changed in a binder: { out: [card ids traded away], in: [cards traded in] }
      GET  /trade?b=<binder>&held=1       also held: [card ids that are up for trade or in an open offer]
      POST /trade { do:'retire', cards:[10 card ids], e, k }   turn in 10 regular cards for a mini pack (only once the bot says turnin)
-     POST /trade { key, do:'switch', off? } or { key, do:'mdel', id, r? }   admin key: pause or open trading; take down a post
+     POST /trade { key, do:'switch', off?, talk? } or { key, do:'mdel', id, r? }   admin key: pause or open trading; close (talk:false) or open the
+                                         cards feed on its own; take down a post
+     POST /trade { do:'post', x, t, c }  the cards feed (smallball.club/rips/ and Trade talk): t = 'show' | 'want' | 'trade', c = one of your own cards
+                                         ('trade' also marks it Up for trade)     { do:'like', id, on }   🔥 on a post
      POST /trade { do:'me'|'name'|'up'|'down'|'post'|'reply'|'del'|'offer'|'accept'|'no'|'cancel', e, k, ... }   (e + k = SB Alerts sign-in)
                                          { mk, do:'del', id, r } = Slip's mod key: remove any post or reply.
      GET  /rips                          🃏 Rip Party feed (Dec 23): the latest finished packs, big pulls, cards people show off, party
@@ -1002,6 +1005,11 @@ export class SbsnLive extends DurableObject {
     try { for (const [k, x] of await this.ctx.storage.list({ prefix: 'o:' })) if (Date.now() - x.at > 30 * 864e5) await this.ctx.storage.delete(k); } catch (_) {}   // old offers; finished trades stay under t:
     this.tFl = false;
   }
+  async tPosts(S) {   // the cards feed, newest activity first. gone = its owner has traded the card away since; ask = you can make an offer for it
+    const now = Date.now(), P = [...(await S.list({ prefix: 'p:' })).values()].filter((x) => now - x.at < 30 * 864e5).sort((x, y) => y.up - x.up).slice(0, 100), out = [];
+    for (const p of P) { const y = Object.assign({}, p, { lk: (p.lk || []).length }); if (p.c) { const own = await S.get('own:' + p.cid); if (own && own.to !== p.who) y.gone = 1; else if (!this.tNo(p.c) && (await S.get('l:' + p.cid) || !(await S.get('hide:' + p.who)))) y.ask = 1; } out.push(y); }
+    return out;
+  }
   async trade(req) {
     const S = this.ctx.storage, now = Date.now(), ip = req.headers.get('x-ip') || '?', DAY = 864e5;
     const J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json' } });
@@ -1011,11 +1019,12 @@ export class SbsnLive extends DurableObject {
     if (req.method !== 'POST') {
       const q = new URL(req.url).searchParams, b = bid(q.get('b')); if (b) return J(Object.assign({ ok: true }, await this.tMoves(b, S), q.get('held') ? { held: [...await this.tHeld(b, S, live)] } : {}));
       const cl = String(q.get('club') || '').replace(/\D/g, '').slice(0, 9); if (cl) { const w = await this.tWho(cl, S); return w ? J(Object.assign({ ok: true }, w)) : J({ ok: false, error: 'Couldn\'t look in the binders just now. Try again in a minute.' }, 503); }
-      const L = [...(await S.list({ prefix: 'l:' })).values()].sort((x, y) => y.at - x.at).slice(0, 400), names = {};
-      const P = [...(await S.list({ prefix: 'p:' })).values()].filter((x) => now - x.at < 30 * DAY).sort((x, y) => y.up - x.up).slice(0, 100);
+      const talkOff = !!(await S.get('talkoff')), P = talkOff ? [] : await this.tPosts(S), names = {};
+      if (q.get('feed')) { for (const id of new Set(P.flatMap((x) => [x.who, ...x.re.map((r) => r.who)]))) names[id] = await nameOf(id); return J({ ok: true, now, posts: P, names, off: !!(await S.get('off')), talkOff }); }   // just the cards feed
+      const L = [...(await S.list({ prefix: 'l:' })).values()].sort((x, y) => y.at - x.at).slice(0, 400);
       const T = [...(await S.list({ prefix: 't:', reverse: true, limit: 30 })).values()];
       for (const id of new Set([...L.map((x) => x.who), ...P.flatMap((x) => [x.who, ...x.re.map((r) => r.who)]), ...T.flatMap((x) => [x.a, x.b])])) names[id] = await nameOf(id);
-      return J({ ok: true, now, list: L, posts: P, done: T, names, off: !!(await S.get('off')) });
+      return J({ ok: true, now, list: L, posts: P, done: T, names, off: !!(await S.get('off')), talkOff });
     }
     let o = null; try { o = await req.json(); } catch (_) {}
     if (!o || typeof o !== 'object') return J({ ok: false, error: 'Bad request.' }, 400);
@@ -1029,7 +1038,9 @@ export class SbsnLive extends DurableObject {
     if (o.do === 'switch' || o.do === 'mdel') {   // 🛡 the admin page (cards/fixes/): the bot checks its admin key
       if (!this.limit('ta:' + ip, 20, 60000)) return J({ ok: false, error: 'Slow down a little.' }, 429);
       const r = await this.tBot('/cards/trade', { do: 'admin', key: String(o.key || '').slice(0, 200) }); if (!r || !r.ok) return J({ ok: false, error: r ? 'Wrong key.' : 'The bot didn\'t answer. Try again.' }, 403);
-      if (o.do === 'switch') { if (o.off === true) await S.put('off', 1); else if (o.off === false) await S.delete('off'); return J({ ok: true, off: !!(await S.get('off')) }); }
+      if (o.do === 'switch') { if (o.off === true) await S.put('off', 1); else if (o.off === false) await S.delete('off'); if (o.talk === false) await S.put('talkoff', 1); else if (o.talk === true) await S.delete('talkoff');
+        const P = await this.tPosts(S), names = {}; for (const id of new Set(P.flatMap((x) => [x.who, ...x.re.map((r) => r.who)]))) names[id] = await nameOf(id);
+        return J({ ok: true, off: !!(await S.get('off')), talkOff: !!(await S.get('talkoff')), posts: P, names }); }
       const P = await S.get('p:' + String(o.id || '')); if (P && o.r) { P.re = P.re.filter((x) => x.id !== o.r); await S.put('p:' + P.id, P); } else if (P) await S.delete('p:' + P.id);
       return J({ ok: true });
     }
@@ -1063,27 +1074,44 @@ export class SbsnLive extends DurableObject {
       if (had) await S.delete(key(had)); await S.put(key(w.t), me); await S.put('n:' + me, w.t); return mineOut();
     }
     if (!(await S.get('n:' + me))) return no('Pick the name other collectors will see first.', { needName: true });
+    const putUp = async (T, B, k, x) => {   // '' or why not
+      const c = (await this.tHas(me, B, T)).get(k); if (!c) return 'That card isn\'t in your binder.';
+      if (this.tNo(c)) return this.tNo(c);
+      if ([...(await T.list({ prefix: 'l:' })).values()].filter((y) => y.who === me && y.id !== k).length >= 40) return 'You can have 40 cards up for trade at once. Take one down first.';
+      await T.put('l:' + k, { id: k, who: me, c, x, at: now }); return '';
+    };
     if (o.do === 'up') {   // 🔁 mark a card Up for trade, with an optional "looking for" note
       const k = ids([o.c])[0], w = await words(o.x, 80); if (w.why) return no(w.why);
       const B = await base(); if (!B) return no(BUSY);
-      const bad = await S.transaction(async (T) => {
-        const c = (await this.tHas(me, B, T)).get(k); if (!c) return 'That card isn\'t in your binder.';
-        if (this.tNo(c)) return this.tNo(c);
-        if ([...(await T.list({ prefix: 'l:' })).values()].filter((x) => x.who === me && x.id !== k).length >= 40) return 'You can have 40 cards up for trade at once. Take one down first.';
-        await T.put('l:' + k, { id: k, who: me, c, x: w.t, at: now }); return '';
-      });
+      const bad = await S.transaction((T) => putUp(T, B, k, w.t));
       return bad ? no(bad) : mineOut();
     }
     if (o.do === 'down') { const k = ids([o.c])[0], L = await S.get('l:' + k); if (L && L.who === me) await S.delete('l:' + k); return mineOut(); }
     if (o.do === 'hide') { if (o.on === true) await S.put('hide:' + me, 1); else if (o.on === false) await S.delete('hide:' + me); return mineOut(); }   // 🙈 only my cards up for trade can be seen here and asked for
+    // 💬 the cards feed (Benton, Dec 24: "a quick chat that people post and show off their favorite pull so far", then "Becomes the main
+    // cards feed/trade forum"): one feed for the Rip Dashboard and Trade talk. A card on a post is read from the poster's real binder.
+    if (['post', 'reply', 'like'].includes(o.do) && await S.get('talkoff')) return no('The cards feed is closed right now.');
+    if (o.do === 'like') {
+      return S.transaction(async (T) => { const P = await T.get('p:' + String(o.id || '')); if (!P) return no('That post is gone.'); const L = (P.lk || []).filter((x) => x !== me); if (o.on !== false && L.length < 500) L.push(me); P.lk = L; await T.put('p:' + P.id, P); return J({ ok: true, lk: L.length }); });
+    }
     if (o.do === 'post' || o.do === 'reply') {
-      const w = await words(o.x, o.do === 'post' ? 280 : 200); if (w.why) return no(w.why); if (!w.t) return no('Write something first.');
-      if (o.do === 'post') {
-        const P = [...(await S.list({ prefix: 'p:' })).values()].filter((x) => x.who === me && now - x.at < 30 * DAY); if (P.length >= 5) return no('You can have 5 posts up at once. Delete an old one first.');
-        const id = nid(); await S.put('p:' + id, { id, who: me, x: w.t, at: now, up: now, re: [] }); return J({ ok: true, id });
-      }
-      const P = await S.get('p:' + String(o.id || '')); if (!P) return no('That post is gone.'); if (P.re.length >= 60) return no('That post is full. Start a new one.');
-      P.re.push({ id: nid(), who: me, x: w.t, at: now }); P.up = now; await S.put('p:' + P.id, P); return J({ ok: true, id: P.id });
+      const post = o.do === 'post', t = post && ['show', 'want', 'trade'].includes(o.t) ? o.t : '', k = post && o.c ? ids([o.c])[0] || '-' : '';
+      if ((t === 'trade' || t === 'show') && !k) return no('Pick a card from your binder first.'); if (t === 'want' && k) return no('A looking-for post is words only.');
+      const w = await words(o.x, post ? 280 : 200); if (w.why) return no(w.why); if (!w.t && !k) return no('Write something first.');
+      const B = k ? await base() : null; if (k && !B) return no(BUSY);
+      if (post ? !this.limit('fa:' + me, 1, 20000) : !this.limit('fr:' + me, 1, 5000)) return no('One at a time. Try again in a few seconds.');
+      if (!this.limit((post ? 'fp:' : 'fq:') + me, post ? 12 : 40, 3600e3)) return no('That\'s a lot of posts. Give it an hour.');
+      return S.transaction(async (T) => {
+        if (!post) {
+          const P = await T.get('p:' + String(o.id || '')); if (!P) return no('That post is gone.'); if (P.re.length >= 60) return no('That post is full. Start a new one.');
+          P.re.push({ id: nid(), who: me, x: w.t, at: now }); P.up = now; await T.put('p:' + P.id, P); return J({ ok: true, id: P.id });
+        }
+        const c = k ? (await this.tHas(me, B, T)).get(k) : null; if (k && (!c || c.limbo || c.kind === 'tph')) return no(c ? 'That card isn\'t ready to show yet.' : 'That card isn\'t in your binder.');
+        if (t === 'trade') { const bad = await putUp(T, B, k, w.t.slice(0, 80)); if (bad) return no(bad); }
+        const id = nid(); await T.put('p:' + id, Object.assign({ id, who: me, x: w.t, at: now, up: now, re: [] }, t ? { t } : {}, c ? { c: this.ripSlim(c), cid: k } : {}));
+        const old = [...(await T.list({ prefix: 'p:' })).values()].filter((x) => x.who === me).sort((x, y) => y.up - x.up).slice(20); for (const x of old) await T.delete('p:' + x.id);   // each person's 20 liveliest posts stay (a new reply counts)
+        return J({ ok: true, id });
+      });
     }
     if (o.do === 'del') {
       const P = await S.get('p:' + String(o.id || '')); if (!P) return J({ ok: true });
@@ -1566,8 +1594,9 @@ export default {
         const cache = caches.default, ck = new Request(url.origin + '/trade?club=' + cl), hit = await cache.match(ck); if (hit) return hit;
         const r = await stub.fetch('https://relay/trade?club=' + cl), res = out(await r.text(), r.status, { 'cache-control': r.ok ? 'public, max-age=30' : 'no-store' }); if (r.ok) ctx.waitUntil(cache.put(ck, res.clone())); return res;
       }
-      const cache = caches.default, ck = new Request(url.origin + '/trade'), hit = await cache.match(ck); if (hit && !url.searchParams.has('now')) return hit;
-      const r = await stub.fetch('https://relay/trade'), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=10' });
+      const fd = url.searchParams.has('feed') ? '?feed=1' : '';   // 💬 ?feed=1 = only the cards feed (posts), for pages that look often
+      const cache = caches.default, ck = new Request(url.origin + '/trade' + fd), hit = await cache.match(ck); if (hit && !url.searchParams.has('now')) return hit;
+      const r = await stub.fetch('https://relay/trade' + fd), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=10' });
       if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
       return res;
     }
