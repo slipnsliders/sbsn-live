@@ -1294,7 +1294,8 @@ export class SbsnLive extends DurableObject {
   // then next one. Rotates a new chase card every 14 minutes"). While the rip party is on, six shiny cards are up. The first person to
   // tap a card has it, right away; cards nobody took stay up. Every 14 minutes a new chase card takes the first spot (one nobody
   // claimed goes to the back of the pile and comes round again) and empty spots are filled. All six claimed = the next pack opens
-  // half a minute later. One card each time round. It moves along when somebody looks (the board on the stream always does).
+  // half a minute later. One claim per owner every 14 minutes (the chase card's clock), counted from their last one, and no other limit
+  // (Benton, Dec 24: "As many cards as you want", "Once per 14 minutes"); a limit per 12 hours can be set on cards/fixes/. It moves along when somebody looks (the board on the stream always does).
   // 🔄 Redraw (Benton, Dec 24: "a one time a session redraw button", "make it card by card"): each unclaimed card but the chase card
   // can be swapped for one from the spares; one redraw per owner in 12 hours. About half the regular spots are SBSN Booth cards.
   //   cur = { id, no, at, open, ends, cards (0 = the chase card), got: { card index: { b, c: [clubs], ip, who, at } } }     ends = when the next chase card comes
@@ -1304,7 +1305,7 @@ export class SbsnLive extends DurableObject {
   // 🌭 the Hot Dog Shower card for anyone who buys a Hawt dog on the stream during the party, one each. On Air only knows Twitch names,
   // so the Party tab gives each signed-in owner a code to type in the chat (!dogcard CODE); buying first or linking first both work.
   //   dog:<twitch name> = { at, b }     dc:<code> = binder     db:<binder> = { code, tw, got }     tw:<twitch name> = binder
-  async gSet() { return Object.assign({ off: false, every: 14, cap: 3 }, (await this.ctx.storage.get('set')) || {}); }
+  async gSet() { const s = (await this.ctx.storage.get('set')) || {}; return Object.assign({ off: false, every: 14 }, s, { cap: s.capAt ? s.cap : 0 }); }   // cap 0 = no limit (a cap from before that rule doesn't count)
   async gParty(fresh) {   // the bot's ▶ Start switch, asked at most every 20 s; no answer = the last one
     const now = Date.now(); if (!this.gP || now - this.gP.t > (fresh ? 3000 : 20000)) { const o = await this.tBot('/cards/party'); if (o && o.ok) this.gP = { t: now, on: !!o.on && now < Number(o.end || Infinity), at: Number(o.at) || 0 }; else if (this.gP) this.gP.t = now - 10000; }
     return this.gP || { on: false, at: 0 };
@@ -1371,6 +1372,7 @@ export class SbsnLive extends DurableObject {
     return { ok: true, now, on: P.on, off: set.off, every: set.every, cap: set.cap, next: P.on && !set.off ? (C ? C.ends : (await S.get('next')) || P.at + 10 * 60000) : 0,
       cur: C && P.on ? { id: C.id, no: C.no, at: C.at, open: C.open, ends: C.ends, cards: C.cards.map((c) => this.ripSlim(c)), got: Object.entries(C.got).map(([i, g]) => ({ i: Number(i), b: g.b, who: g.who, at: g.at })) } : null };
   }
+  gWait(W, b, c, set) { return Math.max(0, ...W.filter((x) => this.gSame(b, c, x)).map((x) => x.at)) + set.every * 60000; }   // when this owner may claim again
   gSame(b, c, x) { return x.b === b || (x.c || []).some((y) => c.includes(y)); }   // the same owner: same sign-in, or a club in common
   async gDog(user, b) {   // a buyer and a binder that belong together: one Hot Dog Shower card, once per Twitch name and once per binder
     return this.ctx.storage.transaction(async (T) => {
@@ -1401,7 +1403,7 @@ export class SbsnLive extends DurableObject {
       if (!this.limit('ga:' + ip, 20, 60000)) return no('Slow down a little.', 429);
       if (o.mk ? !(await modOk(o.mk)) : !((await this.tBot('/cards/trade', { do: 'admin', key: String(o.key).slice(0, 200) })) || {}).ok) return no('Wrong key.', 403);
       if (o.do === 'set') {
-        const s = (await S.get('set')) || {}, num = (x, a, z) => Math.max(a, Math.min(z, Math.round(Number(x)))); if (o.every) s.every = num(o.every, 3, 240); if (o.cap) s.cap = num(o.cap, 1, 50); if (typeof o.off === 'boolean') s.off = o.off;
+        const s = (await S.get('set')) || {}, num = (x, a, z) => Math.max(a, Math.min(z, Math.round(Number(x)))); if (o.every) s.every = num(o.every, 3, 240); if (o.cap != null && o.cap !== '') { s.cap = num(o.cap, 0, 50) || 0; s.capAt = Date.now(); } if (typeof o.off === 'boolean') s.off = o.off;
         await S.transaction(async (T) => { await T.put('set', s); const C = await T.get('cur'); if (s.off && C) { await this.gBack(T, C); await T.put('next', Date.now()); } });   // paused: the open cards wait for the next pack
       } else if (o.do === 'now') { if (!(await this.gParty(true)).on) return no('The rip party isn\'t on yet.'); const s = await this.gSet(); if (s.off) return no('Up for grabs is paused. Turn it on first.'); this.gBad = 0; await S.transaction(async (T) => { const C = await T.get('cur'); if (C) { C.skip = 1; await T.put('cur', C); } else await T.put('next', now); }); }
       else if (o.do !== 'stat') return no('Unknown action.', 400);
@@ -1415,7 +1417,7 @@ export class SbsnLive extends DurableObject {
       if (!code) for (let i = 0; i < 20 && !code; i++) { const c = [...crypto.getRandomValues(new Uint8Array(5))].map((x) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[x % 31]).join(''); if (!(await S.get('dc:' + c))) { code = c; await S.put('dc:' + c, me); await S.put('db:' + me, Object.assign({}, had, { code })); } }
       return J({ ok: true, code, got: !!(had && had.got), tw: (had && had.tw) || '' });
     }
-    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), w = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)).length, D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C ? Number(Object.keys(C.got).find((k) => C.got[k].b === me) ?? -1) : -1, left: Math.max(0, set.cap - w), clubs: clubs.length, mine: clubs.slice(0, 20), way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me), redraw: !((await S.get('rd')) || []).some((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)), dog: { code: D.code || '', got: !!D.got } }; };
+    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), L = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3), w = L.filter((x) => this.gSame(me, clubs, x)).length, next = this.gWait(L, me, clubs, set), D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C ? Number(Object.keys(C.got).find((k) => C.got[k].b === me) ?? -1) : -1, left: set.cap ? Math.max(0, set.cap - w) : 1, wait: next > Date.now() ? next : 0, clubs: clubs.length, mine: clubs.slice(0, 20), way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me), redraw: !((await S.get('rd')) || []).some((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)), dog: { code: D.code || '', got: !!D.got } }; };
     if (o.do === 'me') return J(await mine());
     if (!clubs.length) return no('Up for grabs cards are for SmallBall owners. Add your club at SmallBall.club/grab first.');
     await this.gTick();
@@ -1438,11 +1440,10 @@ export class SbsnLive extends DurableObject {
       const i = o.m != null ? C.cards.findIndex((c) => String(c.mint) === String(o.m)) : -1; if (i < 0) return ((await T.get('left')) || []).some((c) => String(c.mint) === String(o.m)) ? 'Somebody just swapped that card for a new one. Pick another one!' : 'That card isn\'t up any more. Pick another one.';   // by its number: a card can still be up after the pack around it changed
       const g = C.got[i]; if (g) return g.b === me ? '' : 'Somebody was just quicker: ' + g.who + ' claimed that one. Pick another card!';
       const W = ((await T.get('wins')) || []).filter((x) => t - x.at < 12 * 3600e3), G = Object.values(C.got);
-      if (G.some((x) => x.b === me)) return 'You already claimed one of these. You can claim another when the next chase card comes in.';
-      if (W.filter((x) => this.gSame(me, clubs, x)).length >= set.cap) return `You already claimed ${set.cap} cards. Leave some for the others! You can claim again later.`;
-      if (G.some((x) => this.gSame(me, clubs, x))) return 'Another sign-in with one of your clubs already claimed one of these. Catch the next chase card.';
-      if (G.filter((x) => x.ip === ip).length >= 2) return 'Two people at your place already claimed one of these. Catch the next chase card.';
-      C.got[i] = { b: me, c: clubs, ip, who, at: t }; W.push({ b: me, c: clubs, at: t }); await T.put('cur', C); await T.put('wins', W);
+      const next = this.gWait(W, me, clubs, set), min = Math.ceil((next - t) / 60000); if (next > t) return `You can claim one card every ${set.every} minutes. Your next one opens in ${min > 1 ? min + ' minutes' : 'less than a minute'}.`;
+      if (set.cap && W.filter((x) => this.gSame(me, clubs, x)).length >= set.cap) return `You already claimed ${set.cap} cards. Leave some for the others! You can claim again later.`;
+      if (new Set(G.filter((x) => x.ip === ip && !this.gSame(me, clubs, x)).map((x) => x.b)).size >= 2) return 'Two people at your place already claimed one of these. Catch the next chase card.';
+      C.got[i] = { b: me, c: clubs, ip, who, at: t }; W.push({ b: me, c: clubs, at: t }); await T.put('cur', C); await T.put('wins', W.slice(-400));
       await T.put('aw:' + this.tCid(C.cards[i]), { b: me, card: C.cards[i], src: 'grab ' + C.no, at: t }); return '';
     });
     if (!why) await this.gSend();
