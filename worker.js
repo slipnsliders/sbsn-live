@@ -116,6 +116,7 @@ const RIP_RANK = (c) => RIP_BIG(c) * 100 + (c.par === 'star' ? 60 : c.par === 'g
 const RIP_LINES = ['Look what I pulled!', 'Best card in my binder', 'Not for trade. Ever.', 'Make me an offer', 'My favorite player', 'Merry Christmas, SmallBall!'];
 const RIP_RX = ['🔥', '😱'];
 const RIP_RETRY = [0, 12, 35, 70, 110, 170, 240].map((x) => x * 1000);   // the bot's binder can take a minute to show a new pack everywhere
+const RIP_SEASON = 486;   // whose packs folder on the website has every club's name (only for somebody without a card of their own club)
 const RIP_VOTE = [Date.parse('2026-12-25T17:00:00Z'), Date.parse('2026-12-26T03:00:00Z')];   // Pull of the Party: Christmas Day, noon to 10 PM Eastern
 const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05:00:00Z')];   // the party: stream-drop alerts also go to Discord (Slip's phone gets them any day)
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
@@ -976,6 +977,7 @@ export class SbsnLive extends DurableObject {
       if (!(who in names)) names[who] = (await S.get('n:' + who)) || 'Collector';
       list.push({ id: x.k, who, m: x.m, p: x.p, up: up ? 1 : 0 });
     }
+    await Promise.all(Object.keys(names).filter((k) => names[k] === 'Collector').slice(0, 40).map(async (k) => { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + k)).json(); if (j.name) names[k] = j.name; } catch (_) {} }));   // no trading name yet: their owner or club name
     return { list, names, at: I.at };
   }
   async tMail(o, to, B, text) {   // ✉️ an owner message about an offer, sent as the person making it (their sign-in, their Messages limits and blocks)
@@ -1207,6 +1209,25 @@ export class SbsnLive extends DurableObject {
     }
     return this.ripNm.n;
   }
+  // 🏷 Somebody who never picked a name goes by their owner name on SmallBall, or their club's name (Benton, Dec 24: 'Why does something say
+  // "a collector"'). Their club = the one whose free Christmas packs they opened, else the one they claimed a free card as. The owner names are
+  // the website's own list, where a real full name is already cut to the first name. A name somebody picked always wins over this.
+  //   ac:<binder> = { t: club id, n: club name }
+  async ripOwn(b, club) {   // '' = don't know
+    const S = this.ctx.storage, now = Date.now(), M = this.ripOw = this.ripOw || new Map(), had = M.get(b); if (had && now - had.t < (had.n ? 3600e3 : 120e3) && (had.n || !club)) return had.n;
+    M.set(b, { t: now, n: (had && had.n) || '' }); if (M.size > 2000) M.delete(M.keys().next().value);
+    try {
+      const site = async (p) => { for (const u of ['https://smallball.club/', 'https://slipnsliders.github.io/smallball-tools/']) try { const r = await fetch(u + p, { signal: AbortSignal.timeout(4000) }); if (r.ok) return await r.json(); } catch (_) {} return null; };
+      let A = await S.get('ac:' + b);
+      if (!A) {
+        const B = await this.tBase(b), t = (Object.keys((B && B.xmas) || {}).find((k) => B.xmas[k] > 0) || '').split('~')[0] || String(club || ''); if (!/^\d{1,9}$/.test(t)) return '';
+        const c = ((B && B.cards) || []).find((x) => x.club && String(x.club.t) === t && x.club.n), P = c ? null : await site('cards/packs/' + RIP_SEASON + '/' + t + '.json');
+        A = { t, n: String((c && c.club.n) || (P && P.club && P.club.n) || '') }; if (A.n) await S.put('ac:' + b, A);
+      }
+      if (!this.ripOl || now - this.ripOl.t > 3600e3) { const o = await site('realstats/owners.json'); this.ripOl = { t: o ? now : now - 3480e3, c: (o && o.c) || (this.ripOl && this.ripOl.c) || {} }; }
+      const o = this.ripOl.c[A.t], n = String((o && o.o) || A.n || '').slice(0, 24); M.set(b, { t: now, n }); return n;
+    } catch (_) { return ''; }
+  }
   async ripFlush() {   // put waiting packs on the air once the bot's binder has their cards
     if (this.ripFl) return; this.ripFl = true; const S = this.ctx.storage;
     try {
@@ -1246,14 +1267,14 @@ export class SbsnLive extends DurableObject {
   }
   async ripMany() {   // the newest 60 packs, owners who turned their pulls off left out (smallball.club/rips/)
     const S = this.ctx.storage, F = await this.ripNames(), sets = {}, out = [];
-    for (const x of (await S.list({ prefix: 'p:', reverse: true, limit: 60 })).values()) { const s = sets[x.b] = sets[x.b] || (await S.get('s:' + x.b)) || {}; if (!s.off) out.push(Object.assign({}, x, { who: s.name || F[x.b] || 'A collector' })); }
+    for (const x of (await S.list({ prefix: 'p:', reverse: true, limit: 60 })).values()) { const s = sets[x.b] = sets[x.b] || (await S.get('s:' + x.b)) || {}; if (!s.off) out.push(Object.assign({}, x, { who: s.name || F[x.b] || await this.ripOwn(x.b) || 'A collector' })); }
     return out;
   }
   async ripOut() {
     const S = this.ctx.storage, now = Date.now(); if (this.ripV && now - this.ripV.now < 3000) return this.ripV;
     if (await S.get('off')) return { ok: true, off: true, now, packs: [], big: [], show: [], tot: null, vote: null };
     const F = await this.ripNames(), names = {}, off = {};
-    const who = async (b) => { if (!(b in names)) { const s = (await S.get('s:' + b)) || {}; off[b] = !!s.off; names[b] = s.name || F[b] || 'A collector'; } return names[b]; };
+    const who = async (b) => { if (!(b in names)) { const s = (await S.get('s:' + b)) || {}; off[b] = !!s.off; names[b] = s.name || F[b] || (s.off ? '' : await this.ripOwn(b)) || 'A collector'; } return names[b]; };
     const tidy = async (L) => { const out = []; for (const x of L) { const n = await who(x.b); if (!off[x.b]) out.push(Object.assign({}, x, { who: n })); } return out; };
     const packs = await tidy([...(await S.list({ prefix: 'p:', reverse: true, limit: 12 })).values()]), big = await tidy([...(await S.list({ prefix: 'b:', reverse: true, limit: 12 })).values()]);
     const show = await tidy([...(await S.list({ prefix: 'h:', reverse: true, limit: 8 })).values()]);
@@ -1347,7 +1368,7 @@ export class SbsnLive extends DurableObject {
     const now = Date.now(); if (!this.gP || now - this.gP.t > (fresh ? 3000 : 20000)) { const o = await this.tBot('/cards/party'); if (o && o.ok) this.gP = { t: now, on: !!o.on && now < Number(o.end || Infinity), at: Number(o.at) || 0 }; else if (this.gP) this.gP.t = now - 10000; }
     return this.gP || { on: false, at: 0 };
   }
-  async gName(b) { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + b)).json(); return j.name || 'A collector'; } catch (_) { return 'A collector'; } }
+  async gName(b, club) { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + b + (club ? '&c=' + club : ''))).json(); return j.name || 'A collector'; } catch (_) { return 'A collector'; } }
   gTick() { if (!this.gT) this.gT = this.gStep().catch(() => {}).finally(() => { this.gT = null; }); return this.gT; }   // one at a time
   gFree(C) { return C.cards.map((c, i) => i).filter((i) => !C.got[i]); }
   gBooth(L) { return L.filter((c) => c.set === 'SBSN Booth').length; }
@@ -1405,9 +1426,10 @@ export class SbsnLive extends DurableObject {
     }
   }
   async gOut() {
-    const S = this.ctx.storage, now = Date.now(), C = await S.get('cur'), set = await this.gSet(), P = await this.gParty();
+    const S = this.ctx.storage, now = Date.now(), C = await S.get('cur'), set = await this.gSet(), P = await this.gParty(), nm = {};
+    if (C && P.on) { const M = this.gNm = this.gNm || new Map(); for (const g of Object.values(C.got)) if (g.who === 'A collector') { let x = M.get(g.b); if (!x || now - x.t > 60000) M.set(g.b, x = { t: now, n: await this.gName(g.b, (g.c || [])[0]) }); nm[g.b] = x.n; } }   // named since, or found later
     return { ok: true, now, on: P.on, off: set.off, every: set.every, cap: set.cap, next: P.on && !set.off ? (C ? C.ends : (await S.get('next')) || P.at + 10 * 60000) : 0,
-      cur: C && P.on ? { id: C.id, no: C.no, at: C.at, open: C.open, ends: C.ends, cards: C.cards.map((c) => this.ripSlim(c)), got: Object.entries(C.got).map(([i, g]) => ({ i: Number(i), b: g.b, who: g.who, at: g.at })) } : null };
+      cur: C && P.on ? { id: C.id, no: C.no, at: C.at, open: C.open, ends: C.ends, cards: C.cards.map((c) => this.ripSlim(c)), got: Object.entries(C.got).map(([i, g]) => ({ i: Number(i), b: g.b, who: nm[g.b] || g.who, at: g.at })) } : null };
   }
   gWait(W, b, c, set) { return Math.max(0, ...W.filter((x) => this.gSame(b, c, x)).map((x) => x.at)) + set.every * 60000; }   // when this owner may claim again
   gSame(b, c, x) { return x.b === b || (x.c || []).some((y) => c.includes(y)); }   // the same owner: same sign-in, or a club in common
@@ -1471,7 +1493,7 @@ export class SbsnLive extends DurableObject {
       });
       return typeof r === 'string' ? no(r) : J(Object.assign(await mine(), r));
     }
-    const who = await this.gName(me);
+    const who = await Promise.race([this.gName(me, clubs[0]), new Promise((r) => setTimeout(() => r('A collector'), 1200))]);   // a slow name never costs anyone the card: gOut looks again
     const why = await S.transaction(async (T) => {   // the first tap has it: read and written in one go, so two people never get the same card
       const C = await T.get('cur'), t = Date.now(); if (!C) return 'No cards are up right now. The next ones are on their way.';
       const i = o.m != null ? C.cards.findIndex((c) => String(c.mint) === String(o.m)) : -1; if (i < 0) return ((await T.get('left')) || []).some((c) => String(c.mint) === String(o.m)) ? 'Somebody just swapped that card for a new one. Pick another one!' : 'That card isn\'t up any more. Pick another one.';   // by its number: a card can still be up after the pack around it changed
@@ -1521,7 +1543,7 @@ export class SbsnLive extends DurableObject {
     if (new URL(req.url).pathname === '/rips') return this.rips(req);
     if (new URL(req.url).pathname === '/grabs') return this.grabs(req);
     if (new URL(req.url).pathname === '/award') return this.award(req);
-    if (new URL(req.url).pathname === '/ripname') { const b = String(new URL(req.url).searchParams.get('b') || ''), s = (await this.ctx.storage.get('s:' + b)) || {}; return new Response(JSON.stringify({ name: s.off ? '' : s.name || (await this.ripNames())[b] || '' }), { headers: { 'content-type': 'application/json' } }); }
+    if (new URL(req.url).pathname === '/ripname') { const q = new URL(req.url).searchParams, b = String(q.get('b') || ''), s = (await this.ctx.storage.get('s:' + b)) || {}; return new Response(JSON.stringify({ name: s.off ? '' : s.name || (await this.ripNames())[b] || await this.ripOwn(b, q.get('c')) }), { headers: { 'content-type': 'application/json' } }); }
     if (new URL(req.url).pathname === '/trade') return this.trade(req);
     if (new URL(req.url).pathname === '/want') return this.want(req);
     if (new URL(req.url).pathname === '/sbrx') return this.sbrx(req);
