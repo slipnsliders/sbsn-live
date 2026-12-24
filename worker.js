@@ -51,7 +51,8 @@
      POST /rips { do:'me'|'set'|'show', e, k, on, x, c, line }   show my pulls on SBSN or not, my name, show off one card
      POST /rips { mk, do:'hide'|'pause', id, off }   Slip's mod key: take one pull off the air, or pause the whole feed
      GET  /grabs                         🎁 Up for grabs packs (Dec 24): the six cards that are up, who claimed which, when the next chase card comes
-     POST /grabs { do:'me'|'tap'|'dogcode', e, k, m }   signed-in owners: my claim, claim card number m (first tap has it), my code for the Hot Dog Shower card
+     POST /grabs { do:'me'|'tap'|'redraw'|'dogcode', e, k, m }   signed-in owners: my claim, claim card number m (first tap has it), swap card number m
+                                         for another one (once per person in 12 hours), my code for the Hot Dog Shower card
      POST /grabs { mk | key, do:'set'|'now'|'stat', off, every, cap }   Slip: pause, change the timing, bring the next chase card now
      POST /grabs { air, do:'dog'|'code', user, code }   On Air (SBSN_KEY): somebody bought a Hawt dog / typed !dogcard CODE
      POST /room { do:'line', v, g, who, text, ck, k }   the booth's line (text only); GET /room?...&l=<lseq> answers ln: lines after lseq
@@ -116,6 +117,7 @@ const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
 const G_CUT = 8000;   // 🎁 Up for grabs: the cut-in (ms) before the cards show
+const G_SPARE = 3, G_WAIT = 8000;   // 🔄 redraws: spare cards kept ready of each kind (SBSN Booth, the rest), and the wait between two redraws (ms)
 const ELF_MS = 864e5;   // 🧝 how long an elf card waits for a partner before he goes home (docs/cards/trades.mjs has the same)
 export class SbsnLive extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.v = null; this.at = 0; this.seen = new Map(); this.rx = []; this.seq = 0; this.vote = null; this.lim = new Map(); this.booth = null; this.lines = []; this.lseq = 0; this.skip = null; this.chat = null; this.cseq = 0; this.names = new Map(); this.driver = null; this.mods = null; this.cdel = []; this.picks = new Map(); this.vkb = new Map(); }
@@ -1293,8 +1295,11 @@ export class SbsnLive extends DurableObject {
   // tap a card has it, right away; cards nobody took stay up. Every 14 minutes a new chase card takes the first spot (one nobody
   // claimed goes to the back of the pile and comes round again) and empty spots are filled. All six claimed = the next pack opens
   // half a minute later. One card each time round. It moves along when somebody looks (the board on the stream always does).
+  // 🔄 Redraw (Benton, Dec 24: "a one time a session redraw button", "make it card by card"): each unclaimed card but the chase card
+  // can be swapped for one from the spares; one redraw per owner in 12 hours. About half the regular spots are SBSN Booth cards.
   //   cur = { id, no, at, open, ends, cards (0 = the chase card), got: { card index: { b, c: [clubs], ip, who, at } } }     ends = when the next chase card comes
   //   left = regular cards waiting, pile = chase cards waiting     mk = { id, n, ch } cards the bot is being asked for (same id, same cards)
+  //   ms = { id, n, booth } the same for spares (G_SPARE of each kind are kept in left)     rd = [{ b, c, ip, at }] redraws, the last 12 hours
   //   set = { off, every, cap }     wins = [{ b, c, at }] the last 12 hours     aw:<key> = { b, card | dog, src, at } a card on its way to a binder (sent until it lands)
   // 🌭 the Hot Dog Shower card for anyone who buys a Hawt dog on the stream during the party, one each. On Air only knows Twitch names,
   // so the Party tab gives each signed-in owner a code to type in the chat (!dogcard CODE); buying first or linking first both work.
@@ -1307,6 +1312,17 @@ export class SbsnLive extends DurableObject {
   async gName(b) { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + b)).json(); return j.name || 'A collector'; } catch (_) { return 'A collector'; } }
   gTick() { if (!this.gT) this.gT = this.gStep().catch(() => {}).finally(() => { this.gT = null; }); return this.gT; }   // one at a time
   gFree(C) { return C.cards.map((c, i) => i).filter((i) => !C.got[i]); }
+  gBooth(L) { return L.filter((c) => c.set === 'SBSN Booth').length; }
+  gPick(left, up) {   // takes the next regular card out of left: a Booth card while fewer than 3 are up, and not one that's up already
+    const booth = this.gBooth(up) < 3, twin = (c) => c.kind === 'leg' && up.some((x) => x.kind === 'leg' && x.no === c.no), fit = (c) => (c.set === 'SBSN Booth') === booth;
+    let i = left.findIndex((c) => fit(c) && !twin(c)); if (i < 0) i = left.findIndex((c) => !twin(c)); return left.splice(Math.max(0, i), 1)[0];
+  }
+  async gSpare() {   // spare cards for the redraws, asked for ahead of time so a redraw never waits for the bot
+    const S = this.ctx.storage, now = Date.now(); if (now < (this.gBad || 0)) return;
+    let ms = await S.get('ms'); if (!ms) { const left = (await S.get('left')) || [], k = this.gBooth(left), b = Math.max(0, G_SPARE - k), r = Math.max(0, G_SPARE - (left.length - k)); if (b < 2 && r < 2) return; ms = { id: 's' + now.toString(36), n: b + r, booth: b }; await S.put('ms', ms); }
+    const r = await this.tBot('/cards/trade', { do: 'grab', id: ms.id, n: ms.n, booth: ms.booth }); if (!r || !r.ok || !Array.isArray(r.cards)) { this.gBad = now + 30000; return; }
+    await S.transaction(async (T) => { const x = await T.get('ms'); if (!x || x.id !== ms.id) return; await T.put('left', ((await T.get('left')) || []).concat(r.cards.filter((c) => this.tCid(c)))); await T.delete('ms'); });
+  }
   async gBack(T, C) {   // the open cards nobody claimed go back in the piles
     await T.put('left', this.gFree(C).filter((i) => i).map((i) => C.cards[i]).concat((await T.get('left')) || [])); if (!C.got[0]) await T.put('pile', ((await T.get('pile')) || []).concat(C.cards[0])); await T.delete('cur');
   }
@@ -1317,21 +1333,25 @@ export class SbsnLive extends DurableObject {
     if (P.on && !set.off && (!C || now >= C.ends || C.skip || (out && now > last + 30000)) && now >= (this.gBad || 0)) {
       if (!C) { const next = await S.get('next'); if (!next) await S.put('next', Math.max(now, P.at + 10 * 60000)); if (now < (next || P.at + 10 * 60000)) return this.gSend(); }   // the first one: 10 minutes in
       // who fills the six spots: a chase card first, then what's still up, then the pile, then new ones from the bot
-      const stay = C ? this.gFree(C).filter((i) => i).length : 0, have = ((await S.get('left')) || []).length, pile = ((await S.get('pile')) || []).length, old = pile >= 6; let add = [], mk = await S.get('mk');
-      if (!mk && (!old || stay + have < 5)) { mk = { id: 'g' + now.toString(36), ch: !old, n: Math.max(0, 5 - stay - have) + (old ? 0 : 1) }; await S.put('mk', mk); }
+      const stay = C ? this.gFree(C).filter((i) => i).length : 0, L0 = (await S.get('left')) || [], have = L0.length, pile = ((await S.get('pile')) || []).length, old = pile >= 6; let add = [], mk = await S.get('mk');
+      if (!mk && (!old || stay + have < 5)) { mk = { id: 'g' + now.toString(36), ch: !old, n: Math.max(0, 5 - stay - have) + (old ? 0 : 1), booth: Math.max(0, 3 - this.gBooth(L0) - (C ? this.gBooth(this.gFree(C).filter((i) => i).map((i) => C.cards[i])) : 0)) }; await S.put('mk', mk); }
       if (mk) {
-        const r = await this.tBot('/cards/trade', { do: 'grab', id: mk.id, n: mk.n, chase: mk.ch }); if (r && r.ok && Array.isArray(r.cards)) add = r.cards.filter((c) => this.tCid(c));
+        const r = await this.tBot('/cards/trade', { do: 'grab', id: mk.id, n: mk.n, chase: mk.ch, booth: mk.booth }); if (r && r.ok && Array.isArray(r.cards)) add = r.cards.filter((c) => this.tCid(c));
         else { this.gBad = now + 30000; return this.gSend(); }   // the bot is busy: what's up stays up
       }
       await S.transaction(async (T) => {
         const X = await T.get('cur'), s = (await T.get('set')) || {}; if ((X && X.id) !== (C && C.id) || s.off) return;
         let left = (await T.get('left')) || [], P2 = (await T.get('pile')) || [], chase = null; if (add.length) { if (mk.ch) chase = add.shift(); left = left.concat(add); } if (mk) await T.delete('mk');
         const up = X ? this.gFree(X) : [], was = up[0] === 0 ? X.cards[0] : null; if (!chase) chase = P2.shift(); if (was) P2.push(was); if (!chase) chase = P2.shift() || left.shift(); if (!chase) return;
-        const rest = up.filter((i) => i).map((i) => X.cards[i]), cards = [chase].concat(rest, left.splice(0, 5 - rest.length)), no = ((await T.get('no')) || 0) + 1, at = Date.now();
+        const rest = up.filter((i) => i).map((i) => X.cards[i]), fill = [];
+        if (rest.length === 5 && this.gBooth(rest) < 3 && this.gBooth(left)) left.push(rest.splice(rest.findIndex((c) => c.set !== 'SBSN Booth'), 1)[0]);   // too few Booth cards up: one spot changes with the chase card
+        const no = ((await T.get('no')) || 0) + 1, at = Date.now();
+        while (rest.length + fill.length < 5 && left.length) fill.push(this.gPick(left, rest.concat(fill))); const cards = [chase].concat(rest, fill);
         await T.put('no', no); await T.put('left', left); await T.put('pile', P2); await T.put('next', at + G_CUT + set.every * 60000);
         await T.put('cur', { id: 'g' + no + '-' + at.toString(36), no, at, open: at + G_CUT, ends: at + G_CUT + set.every * 60000, cards, got: {} });
       });
     }
+    if (P.on && !set.off && (await S.get('cur'))) await this.gSpare();
     return this.gSend();
   }
   async gSend() {   // cards on their way: sent again on every look until the trading ledger says it has them (it never adds one twice)
@@ -1387,7 +1407,7 @@ export class SbsnLive extends DurableObject {
       else if (o.do !== 'stat') return no('Unknown action.', 400);
       await this.gTick(); return J(Object.assign(await this.gOut(), { left: ((await S.get('left')) || []).length + ((await S.get('pile')) || []).length, given: ((await S.get('wins')) || []).length, waiting: (await S.list({ prefix: 'aw:' })).size, dogs: (await S.list({ prefix: 'dog:' })).size }));
     }
-    if (!['me', 'tap', 'dogcode'].includes(o.do)) return no('Unknown action.', 400);
+    if (!['me', 'tap', 'redraw', 'dogcode'].includes(o.do)) return no('Unknown action.', 400);
     const A = await this.pmAuth(o, true); if (A.err) return J({ ok: false, error: A.err, out: !!A.out });
     const me = (await sha('cards|' + A.e)).slice(0, 12), clubs = A.clubs || [];
     if (o.do === 'dogcode') {   // my own code for the chat, made once
@@ -1395,13 +1415,27 @@ export class SbsnLive extends DurableObject {
       if (!code) for (let i = 0; i < 20 && !code; i++) { const c = [...crypto.getRandomValues(new Uint8Array(5))].map((x) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[x % 31]).join(''); if (!(await S.get('dc:' + c))) { code = c; await S.put('dc:' + c, me); await S.put('db:' + me, Object.assign({}, had, { code })); } }
       return J({ ok: true, code, got: !!(had && had.got), tw: (had && had.tw) || '' });
     }
-    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), w = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)).length, D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C ? Number(Object.keys(C.got).find((k) => C.got[k].b === me) ?? -1) : -1, left: Math.max(0, set.cap - w), clubs: clubs.length, mine: clubs.slice(0, 20), way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me), dog: { code: D.code || '', got: !!D.got } }; };
+    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), w = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)).length, D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C ? Number(Object.keys(C.got).find((k) => C.got[k].b === me) ?? -1) : -1, left: Math.max(0, set.cap - w), clubs: clubs.length, mine: clubs.slice(0, 20), way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me), redraw: !((await S.get('rd')) || []).some((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)), dog: { code: D.code || '', got: !!D.got } }; };
     if (o.do === 'me') return J(await mine());
     if (!clubs.length) return no('Up for grabs cards are for SmallBall owners. Add your club at SmallBall.club/grab first.');
-    await this.gTick(); const who = await this.gName(me);
+    await this.gTick();
+    if (o.do === 'redraw') {   // 🔄 one card swapped for a spare, in one go like a claim: whoever comes first, the claim or the redraw, wins
+      const r = await S.transaction(async (T) => {
+        const C = await T.get('cur'), t = Date.now(); if (!C) return 'No cards are up right now. The next ones are on their way.';
+        const i = C.cards.findIndex((c) => String(c.mint) === String(o.m)); if (i < 0) return 'That card isn\'t up any more. Your redraw is still yours.';
+        if (!i) return 'The chase card can\'t be redrawn. A new one comes by itself.'; if (C.got[i]) return 'Too late: ' + C.got[i].who + ' just claimed that one. Your redraw is still yours.';
+        const R = ((await T.get('rd')) || []).filter((x) => t - x.at < 12 * 3600e3); if (R.some((x) => this.gSame(me, clubs, x)) || R.filter((x) => x.ip === ip).length >= 2) return 'You already used your redraw. You get another one 12 hours after the last.';
+        if (t - (C.rdAt || 0) < G_WAIT) return 'Somebody just redrew a card. Try again in a few seconds. Your redraw is still yours.';
+        const left = (await T.get('left')) || []; if (!left.length) return 'No spare card is ready yet. Try again in a minute. Your redraw is still yours.';
+        const old = C.cards[i]; C.cards[i] = this.gPick(left, C.cards.filter((_, j) => j && j !== i).concat(old.kind === 'leg' ? Object.assign({}, old, { set: '' }) : [])); left.push(old); C.rdAt = t; R.push({ b: me, c: clubs, ip, at: t });
+        await T.put('cur', C); await T.put('left', left); await T.put('rd', R); return { old: old.mint, card: this.ripSlim(C.cards[i]) };
+      });
+      return typeof r === 'string' ? no(r) : J(Object.assign(await mine(), r));
+    }
+    const who = await this.gName(me);
     const why = await S.transaction(async (T) => {   // the first tap has it: read and written in one go, so two people never get the same card
       const C = await T.get('cur'), t = Date.now(); if (!C) return 'No cards are up right now. The next ones are on their way.';
-      const i = o.m != null ? C.cards.findIndex((c) => String(c.mint) === String(o.m)) : -1; if (i < 0) return 'That card isn\'t up any more. Pick another one.';   // by its number: a card can still be up after the pack around it changed
+      const i = o.m != null ? C.cards.findIndex((c) => String(c.mint) === String(o.m)) : -1; if (i < 0) return ((await T.get('left')) || []).some((c) => String(c.mint) === String(o.m)) ? 'Somebody just swapped that card for a new one. Pick another one!' : 'That card isn\'t up any more. Pick another one.';   // by its number: a card can still be up after the pack around it changed
       const g = C.got[i]; if (g) return g.b === me ? '' : 'Somebody was just quicker: ' + g.who + ' claimed that one. Pick another card!';
       const W = ((await T.get('wins')) || []).filter((x) => t - x.at < 12 * 3600e3), G = Object.values(C.got);
       if (G.some((x) => x.b === me)) return 'You already claimed one of these. You can claim another when the next chase card comes in.';
