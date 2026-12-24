@@ -115,7 +115,7 @@ const RIP_VOTE = [Date.parse('2026-12-25T17:00:00Z'), Date.parse('2026-12-26T03:
 const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05:00:00Z')];   // tell Slip if the stream drops (the whole party)
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
-const G_CUT = 8000, G_FIRST = 180;   // 🎁 Up for grabs: the cut-in (ms) before the cards show, and how long the first pack stays open (s)
+const G_CUT = 8000;   // 🎁 Up for grabs: the cut-in (ms) before the cards show
 const ELF_MS = 864e5;   // 🧝 how long an elf card waits for a partner before he goes home (docs/cards/trades.mjs has the same)
 export class SbsnLive extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.v = null; this.at = 0; this.seen = new Map(); this.rx = []; this.seq = 0; this.vote = null; this.lim = new Map(); this.booth = null; this.lines = []; this.lseq = 0; this.skip = null; this.chat = null; this.cseq = 0; this.names = new Map(); this.driver = null; this.mods = null; this.cdel = []; this.picks = new Map(); this.vkb = new Map(); }
@@ -1291,15 +1291,15 @@ export class SbsnLive extends DurableObject {
   // some good ones!"). While the rip party is on, a pack of 6 shiny cards opens every 15 minutes. Everyone signed in taps ONE card;
   // when the time is up each card goes to one random person who tapped it, so a late stream picture costs nobody a card. Cards
   // nobody took come back in the next pack. It moves along when somebody looks (the board on the stream always does).
-  // The cards show after an 8 second "And NOW up for grabs!" cut-in, and the very first pack stays open 3 minutes, so a new person has time
-  // to sign in (Benton, Dec 24: "Make it explicitly obvious how to claim").
+  // The cards show after an 8 second "And NOW up for grabs!" cut-in, and a pack stays open about 14 minutes while the
+  // stream shows other things, so a new person has time to sign in (Benton, Dec 24: "just keep them up and keep showing other stuff").
   //   cur = { id, no, at, open, ends, cards, taps: { binder: { i, c: [clubs], ip } }, done: [{ i, b, who }] }     next = when the next pack opens
   //   left = cards nobody took     mk = { id, n } a pack the bot is being asked for (same id, same cards)     set = { off, every, win, cap }
   //   wins = [{ b, c, at }] the last 12 hours     aw:<key> = { b, card | dog, src, at } a card on its way to a binder (sent until it lands)
   // 🌭 the Hot Dog Shower card for anyone who buys a Hawt dog on the stream during the party, one each. On Air only knows Twitch names,
   // so the Party tab gives each signed-in owner a code to type in the chat (!dogcard CODE); buying first or linking first both work.
   //   dog:<twitch name> = { at, b }     dc:<code> = binder     db:<binder> = { code, tw, got }     tw:<twitch name> = binder
-  async gSet() { return Object.assign({ off: false, every: 15, win: 75, cap: 3 }, (await this.ctx.storage.get('set')) || {}); }
+  async gSet() { return Object.assign({ off: false, every: 15, win: 840, cap: 3 }, (await this.ctx.storage.get('set')) || {}); }
   async gParty(fresh) {   // the bot's ▶ Start switch, asked at most every 20 s; no answer = the last one
     const now = Date.now(); if (!this.gP || now - this.gP.t > (fresh ? 3000 : 20000)) { const o = await this.tBot('/cards/party'); if (o && o.ok) this.gP = { t: now, on: !!o.on && now < Number(o.end || Infinity), at: Number(o.at) || 0 }; else if (this.gP) this.gP.t = now - 10000; }
     return this.gP || { on: false, at: 0 };
@@ -1336,7 +1336,7 @@ export class SbsnLive extends DurableObject {
         const X = await T.get('cur'), s = (await T.get('set')) || {}; if ((X && !X.done) || s.off) return;
         const left = (await T.get('left')) || [], cards = left.splice(0, 6).concat(add), no = ((await T.get('no')) || 0) + 1, at = Date.now(); if (!cards.length) return;
         if (add.length) await T.delete('mk');
-        await T.put('no', no); await T.put('left', left.concat(cards.splice(6))); await T.put('cur', { id: 'g' + no + '-' + at.toString(36), no, at, open: at + G_CUT, ends: at + G_CUT + (no === 1 ? Math.max(set.win, G_FIRST) : set.win) * 1000, cards, taps: {} }); await T.put('next', at + set.every * 60000);
+        await T.put('no', no); await T.put('left', left.concat(cards.splice(6))); await T.put('cur', { id: 'g' + no + '-' + at.toString(36), no, at, open: at + G_CUT, ends: at + G_CUT + Math.min(set.win, set.every * 60 - 60) * 1000, cards, taps: {} }); await T.put('next', at + set.every * 60000);
       });
     }
     return this.gSend();
@@ -1389,7 +1389,7 @@ export class SbsnLive extends DurableObject {
       if (!this.limit('ga:' + ip, 20, 60000)) return no('Slow down a little.', 429);
       if (o.mk ? !(await modOk(o.mk)) : !((await this.tBot('/cards/trade', { do: 'admin', key: String(o.key).slice(0, 200) })) || {}).ok) return no('Wrong key.', 403);
       if (o.do === 'set') {
-        const s = (await S.get('set')) || {}, num = (x, a, z) => Math.max(a, Math.min(z, Math.round(Number(x)))); if (o.every) s.every = num(o.every, 3, 240); if (o.win) s.win = num(o.win, 30, 300); if (o.cap) s.cap = num(o.cap, 1, 50); if (typeof o.off === 'boolean') s.off = o.off;
+        const s = (await S.get('set')) || {}, num = (x, a, z) => Math.max(a, Math.min(z, Math.round(Number(x)))); if (o.every) s.every = num(o.every, 3, 240); if (o.win) s.win = num(o.win, 30, 14340); if (o.cap) s.cap = num(o.cap, 1, 50); if (typeof o.off === 'boolean') s.off = o.off;
         await S.transaction(async (T) => { await T.put('set', s); const C = await T.get('cur'); if (s.off && C && !C.done) { await T.put('left', C.cards.concat((await T.get('left')) || [])); await T.delete('cur'); } });   // paused: the open cards wait for the next pack
       } else if (o.do === 'now') { if (!(await this.gParty(true)).on) return no('The rip party isn\'t on yet.'); const s = await this.gSet(); if (s.off) return no('Up for grabs is paused. Turn it on first.'); this.gBad = 0; await S.put('next', now); }
       else if (o.do !== 'stat') return no('Unknown action.', 400);
