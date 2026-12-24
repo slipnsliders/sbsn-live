@@ -115,6 +115,7 @@ const RIP_VOTE = [Date.parse('2026-12-25T17:00:00Z'), Date.parse('2026-12-26T03:
 const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05:00:00Z')];   // tell Slip if the stream drops (the whole party)
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
+const G_CUT = 8000, G_FIRST = 180;   // 🎁 Up for grabs: the cut-in (ms) before the cards show, and how long the first pack stays open (s)
 const ELF_MS = 864e5;   // 🧝 how long an elf card waits for a partner before he goes home (docs/cards/trades.mjs has the same)
 export class SbsnLive extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.v = null; this.at = 0; this.seen = new Map(); this.rx = []; this.seq = 0; this.vote = null; this.lim = new Map(); this.booth = null; this.lines = []; this.lseq = 0; this.skip = null; this.chat = null; this.cseq = 0; this.names = new Map(); this.driver = null; this.mods = null; this.cdel = []; this.picks = new Map(); this.vkb = new Map(); }
@@ -385,15 +386,15 @@ export class SbsnLive extends DurableObject {
   // Chats are club to club ("Dave · #512338"); a club belongs to the first signed-in email that claims it (a claim from the
   // Club Kit, which reads SmallBall's own club list, beats one from the web inbox, which only has the clubs typed into SB Alerts).
   // Messages to a club nobody has claimed yet wait for 30 days. Text only, 500 characters, kept 90 days.
-  async pmAuth(o) {
+  async pmAuth(o, club) {   // club: a sign-in remembered with no club is asked again (they may have just added one)
     const e = String(o.e || '').trim().toLowerCase().slice(0, 160), k = String(o.k || '').slice(0, 160);
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) || k.length < 8) return { err: 'Sign in with your SB Alerts email first.' };
     const h = await sha(e + '|' + k), now = Date.now();
     this.pmOk = this.pmOk || new Map();
     const hit = this.pmOk.get(e);
-    if (hit && hit.h === h && now - hit.at < 7 * 864e5) return { e, clubs: hit.clubs };
+    if (hit && hit.h === h && now - hit.at < 7 * 864e5 && !(club && !(hit.clubs || []).length)) return { e, clubs: hit.clubs };
     const st = await this.ctx.storage.get('ok:' + e);
-    if (st && st.h === h && now - st.at < 7 * 864e5) { this.pmOk.set(e, st); return { e, clubs: st.clubs || [] }; }
+    if (st && st.h === h && now - st.at < 7 * 864e5 && !(club && !(st.clubs || []).length)) { this.pmOk.set(e, st); return { e, clubs: st.clubs || [] }; }
     if (!this.limit('au:' + e, 6, 3600e3)) return { err: 'Too many sign-in checks. Try again in an hour.' };
     let me = null;
     try {
@@ -1290,7 +1291,9 @@ export class SbsnLive extends DurableObject {
   // some good ones!"). While the rip party is on, a pack of 6 shiny cards opens every 15 minutes. Everyone signed in taps ONE card;
   // when the time is up each card goes to one random person who tapped it, so a late stream picture costs nobody a card. Cards
   // nobody took come back in the next pack. It moves along when somebody looks (the board on the stream always does).
-  //   cur = { id, no, at, ends, cards, taps: { binder: { i, c: [clubs], ip } }, done: [{ i, b, who }] }     next = when the next pack opens
+  // The cards show after an 8 second "And NOW up for grabs!" cut-in, and the very first pack stays open 3 minutes, so a new person has time
+  // to sign in (Benton, Dec 24: "Make it explicitly obvious how to claim").
+  //   cur = { id, no, at, open, ends, cards, taps: { binder: { i, c: [clubs], ip } }, done: [{ i, b, who }] }     next = when the next pack opens
   //   left = cards nobody took     mk = { id, n } a pack the bot is being asked for (same id, same cards)     set = { off, every, win, cap }
   //   wins = [{ b, c, at }] the last 12 hours     aw:<key> = { b, card | dog, src, at } a card on its way to a binder (sent until it lands)
   // 🌭 the Hot Dog Shower card for anyone who buys a Hawt dog on the stream during the party, one each. On Air only knows Twitch names,
@@ -1333,7 +1336,7 @@ export class SbsnLive extends DurableObject {
         const X = await T.get('cur'), s = (await T.get('set')) || {}; if ((X && !X.done) || s.off) return;
         const left = (await T.get('left')) || [], cards = left.splice(0, 6).concat(add), no = ((await T.get('no')) || 0) + 1, at = Date.now(); if (!cards.length) return;
         if (add.length) await T.delete('mk');
-        await T.put('no', no); await T.put('left', left.concat(cards.splice(6))); await T.put('cur', { id: 'g' + no + '-' + at.toString(36), no, at, ends: at + set.win * 1000, cards, taps: {} }); await T.put('next', at + set.every * 60000);
+        await T.put('no', no); await T.put('left', left.concat(cards.splice(6))); await T.put('cur', { id: 'g' + no + '-' + at.toString(36), no, at, open: at + G_CUT, ends: at + G_CUT + (no === 1 ? Math.max(set.win, G_FIRST) : set.win) * 1000, cards, taps: {} }); await T.put('next', at + set.every * 60000);
       });
     }
     return this.gSend();
@@ -1354,7 +1357,7 @@ export class SbsnLive extends DurableObject {
     const S = this.ctx.storage, now = Date.now(), C = await S.get('cur'), set = await this.gSet(), P = await this.gParty();
     const n = C ? C.cards.map((_, i) => Object.values(C.taps).filter((t) => t.i === i).length) : [];
     return { ok: true, now, on: P.on, off: set.off, every: set.every, win: set.win, cap: set.cap, next: P.on && !set.off ? (await S.get('next')) || P.at + 10 * 60000 : 0,
-      cur: C && now - C.ends < 3 * 60000 ? { id: C.id, no: C.no, at: C.at, ends: C.ends, cards: C.cards.map((c) => this.ripSlim(c)), n, done: C.done || null } : null };
+      cur: C && now - C.ends < 3 * 60000 ? { id: C.id, no: C.no, at: C.at, open: C.open || C.at, ends: C.ends, cards: C.cards.map((c) => this.ripSlim(c)), n, done: C.done || null } : null };
   }
   gSame(b, c, x) { return x.b === b || (x.c || []).some((y) => c.includes(y)); }   // the same owner: same sign-in, or a club in common
   async gDog(user, b) {   // a buyer and a binder that belong together: one Hot Dog Shower card, once per Twitch name and once per binder
@@ -1393,16 +1396,16 @@ export class SbsnLive extends DurableObject {
       await this.gTick(); return J(Object.assign(await this.gOut(), { left: ((await S.get('left')) || []).length, given: ((await S.get('wins')) || []).length, waiting: (await S.list({ prefix: 'aw:' })).size, dogs: (await S.list({ prefix: 'dog:' })).size }));
     }
     if (!['me', 'tap', 'dogcode'].includes(o.do)) return no('Unknown action.', 400);
-    const A = await this.pmAuth(o); if (A.err) return J({ ok: false, error: A.err, out: !!A.out });
+    const A = await this.pmAuth(o, true); if (A.err) return J({ ok: false, error: A.err, out: !!A.out });
     const me = (await sha('cards|' + A.e)).slice(0, 12), clubs = A.clubs || [];
     if (o.do === 'dogcode') {   // my own code for the chat, made once
       const had = await S.get('db:' + me); let code = had && had.code;
       if (!code) for (let i = 0; i < 20 && !code; i++) { const c = [...crypto.getRandomValues(new Uint8Array(5))].map((x) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[x % 31]).join(''); if (!(await S.get('dc:' + c))) { code = c; await S.put('dc:' + c, me); await S.put('db:' + me, Object.assign({}, had, { code })); } }
       return J({ ok: true, code, got: !!(had && had.got), tw: (had && had.tw) || '' });
     }
-    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), w = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)).length, D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C && C.taps[me] ? C.taps[me].i : -1, left: Math.max(0, set.cap - w), clubs: clubs.length, dog: { code: D.code || '', got: !!D.got } }; };
+    const set = await this.gSet(), mine = async () => { const C = await S.get('cur'), w = ((await S.get('wins')) || []).filter((x) => now - x.at < 12 * 3600e3 && this.gSame(me, clubs, x)).length, D = (await S.get('db:' + me)) || {}; return { ok: true, me, id: C ? C.id : '', i: C && C.taps[me] ? C.taps[me].i : -1, left: Math.max(0, set.cap - w), clubs: clubs.length, mine: clubs.slice(0, 20), way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me), dog: { code: D.code || '', got: !!D.got } }; };
     if (o.do === 'me') return J(await mine());
-    if (!clubs.length) return no('Up for grabs cards are for SmallBall owners. Add your club at SmallBall.club/alerts first.');
+    if (!clubs.length) return no('Up for grabs cards are for SmallBall owners. Add your club at SmallBall.club/grab first.');
     const i = Number(o.i); await this.gTick();
     const why = await S.transaction(async (T) => {
       const C = await T.get('cur'), t = Date.now(); if (!C || C.done || C.id !== o.id || t >= C.ends) return 'That pack just closed. The next one is on its way.';
