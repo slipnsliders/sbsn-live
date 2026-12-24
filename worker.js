@@ -112,7 +112,7 @@ const RIP_LINES = ['Look what I pulled!', 'Best card in my binder', 'Not for tra
 const RIP_RX = ['🔥', '😱'];
 const RIP_RETRY = [0, 12, 35, 70, 110, 170, 240].map((x) => x * 1000);   // the bot's binder can take a minute to show a new pack everywhere
 const RIP_VOTE = [Date.parse('2026-12-25T17:00:00Z'), Date.parse('2026-12-26T03:00:00Z')];   // Pull of the Party: Christmas Day, noon to 10 PM Eastern
-const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05:00:00Z')];   // tell Slip if the stream drops (the whole party)
+const RIP_WATCH = [Date.parse('2026-12-24T00:00:00Z'), Date.parse('2026-12-26T05:00:00Z')];   // the party: stream-drop alerts also go to Discord (Slip's phone gets them any day)
 const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
 const G_CUT = 8000;   // 🎁 Up for grabs: the cut-in (ms) before the cards show
@@ -202,7 +202,7 @@ export class SbsnLive extends DurableObject {
     await S.put('vbest', best);
     // forget points older than 40 days
     if (!this.vSwept || now - this.vSwept > 864e5) { this.vSwept = now; const all = await S.list({ prefix: 'vp:', limit: 500 }), cut = vDay(now - 40 * 864e5), old = [...all.keys()].filter((k) => k.slice(3) < cut); for (let j = 0; j < old.length; j += 128) await S.delete(old.slice(j, j + 128)); }
-    if (now >= RIP_WATCH[0] && now < RIP_WATCH[1]) await this.ripWatch(now, tw).catch(() => {});
+    await this.ripWatch(now, tw).catch(() => {});
     this.vLast = { t: now, ch, tw: tn, fol: tw ? tw.fol : null, live: tw ? tw.live : null, title: tw ? tw.title : '' };
   }
   async views(req) {
@@ -1425,17 +1425,26 @@ export class SbsnLive extends DurableObject {
     });
     this.ctx.waitUntil ? this.ctx.waitUntil(this.tFlush()) : this.tFlush(); return J({ ok: true });
   }
-  // 🚨 the party runs with nobody at the desk: if Twitch goes off, or On Air stops sending while Twitch is on, the bot tells Slip
+  // 🚨 Stream watch (Slip, Dec 24: "in general when stream goes down"), every 2 minutes: Twitch goes off, or On Air stops sending
+  // while Twitch is live → the bot tells Slip's phone. Two misses in a row, one alert per drop, one more when it's back (if that's
+  // within 3 hours; later it's simply the next show). tw null = Twitch didn't answer: no verdict either way.
+  // W: live = armed (last seen live), off / mute = misses in a row, oa = On Air was sending, down = { twitch, onair } told and still out.
   async ripWatch(now, tw) {
-    const S = this.ctx.storage, W = (await S.get('ripw')) || { live: 0, off: 0, told: {}, mute: 0 }; if (!tw) return;
-    let why = '';
+    if (!tw) return;
+    const S = this.ctx.storage, W = Object.assign({ live: 0, off: 0, oa: 0, mute: 0 }, await S.get('ripw')); W.down = W.down || {};
+    const tell = async (down) => {
+      const discord = now >= RIP_WATCH[0] && now < RIP_WATCH[1];
+      try { const r = await Promise.race([this.env.BOT.fetch('https://smallball-bot/sbsn/want', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ down, discord }) }), new Promise((ok) => setTimeout(ok, 15000))]); return !!(r && r.ok && (await r.json()).ok); } catch (_) { return false; }
+    };
+    const back = async (k) => { const at = W.down[k]; delete W.down[k]; if (at && now - at < 3 * 3600e3) await tell(k + 'back'); };
     if (tw.live) {
-      W.live = now; W.off = 0; let st = null; try { st = await (await this.ripStub('sbsn').fetch('https://relay/state')).json(); } catch (_) {}
-      if (st && st.live !== false) { W.oa = now; W.mute = 0; } else if (st && W.oa) { W.mute++; if (W.mute >= 2) why = 'onair'; }
-    } else if (W.live) { W.off++; if (W.off >= 2) why = 'twitch'; }
-    if (why && now - (W.told[why] || 0) > 30 * 60000) {
-      let r = null; try { r = await Promise.race([this.env.BOT.fetch('https://smallball-bot/sbsn/want', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ down: why }) }), new Promise((ok) => setTimeout(ok, 3000))]); } catch (_) {}
-      if (r && r.ok) { W.told[why] = now; if (why === 'twitch') { W.live = 0; W.oa = 0; } }   // said once per drop; armed again when it's back
+      W.live = now; W.off = 0; if (W.down.twitch) await back('twitch');
+      let st = null; try { st = await (await this.ripStub('sbsn').fetch('https://relay/state')).json(); } catch (_) {}
+      if (st && st.live !== false) { W.oa = now; W.mute = 0; if (W.down.onair) await back('onair'); }
+      else if (st && W.oa) { W.mute++; if (W.mute >= 2 && await tell('onair')) { W.down.onair = now; W.oa = 0; W.mute = 0; } }
+    } else {
+      delete W.down.onair; W.oa = 0; W.mute = 0;   // the whole stream is off: that's the one to tell
+      if (W.live) { W.off++; if (W.off >= 2 && await tell('twitch')) { W.down.twitch = now; W.live = 0; W.off = 0; } }
     }
     await S.put('ripw', W);
   }

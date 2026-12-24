@@ -47,3 +47,9 @@ Updating later: the button made a copy of this folder in Slip's GitHub; change `
 - `POST /want { do:'note', v, p, x, n }`: what they'd like from SBSN (picks, up to 300 characters, optional name). Not public:
   `POST /want { do:'notes', key }` with SBSN_KEY reads them, for Slip's ecosystem report.
 - When 3 people are asking at once, the bot posts a heads-up for Slip (`/sbsn/want` over the BOT binding), at most every 6 hours.
+
+## 🚨 Stream-down alerts (Dec 24, 2026)
+- The same 2-minute cron watches Twitch (`ripWatch`). Two misses in a row, or On Air going quiet while Twitch is live, sends
+  `{ down }` to the bot's `/sbsn/want` over the BOT binding: one alert per drop and one when it's back (within 3 hours).
+- The bot sends it to the one SB Alerts address set on smallball.club/cards/fixes/ (admin key), by email if no phone takes it,
+  and to Discord during the Rip Party only. Test: `node tools/stream-down-test.mjs` in smallball-tools.
