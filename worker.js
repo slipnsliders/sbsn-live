@@ -904,38 +904,43 @@ export class SbsnLive extends DurableObject {
     for (const [k, c] of M) if (c.elf) { const y = Object.assign({}, c); delete y.elf; if (Date.now() - Date.parse(c.at) < ELF_MS && !(await S.get('own:' + k))) y.limbo = 1; M.set(k, y); }
     return M;
   }
-  // 🧝 the elves mixed up the packs: 3 men of each owner's own Christmas pack are swapped 1 for 1 with 3 different owners. It only
-  // pairs people who have both opened that pack, so nobody waits on someone who never comes; the few still unpaired wait in line
-  // (ew:<time>:<binder>), and after a day a man goes home. A swap is written like any trade, so no card is copied or lost.
-  //   elf:<binder> = { at, club, s: [{ b, lost, got, ln, gn, gc }] }   (their binder, my card they have, their card I have, names, their club)
-  async tElves(me, cards, clubs) {
-    const S = this.ctx.storage, fresh = (cards || []).filter((c) => c && c.elf && !c.kind && this.tCid(c) && c.club && Date.now() - Date.parse(c.at) < ELF_MS).slice(0, 3);
-    if (!fresh.length) return;
-    await S.transaction(async (T) => {
-      if (await T.get('off') || await T.get('elf:' + me)) return;
-      const club = String(fresh[0].club.t), mine = [...new Set([club, ...(clubs || []).map(String)])], left = [], E = { at: Date.parse(fresh[0].at), club, s: [] }, now = Date.now();
-      for (const c of fresh) if (!(await T.get('own:' + this.tCid(c)))) left.push(c);
-      for (const [k, w] of await T.list({ prefix: 'ew:' })) {
-        if (now - w.at >= ELF_MS || !w.left.length) { await T.delete(k); continue; }
-        if (!left.length) break; if (w.b === me || w.clubs.some((c) => mine.includes(c))) continue;   // never your own club's men
-        const a = left.shift(), z = w.left.shift(), ka = this.tCid(a), kz = this.tCid(z), id = 'elf-' + ka, WE = await T.get('elf:' + w.b), rows = [];
-        for (const [c, k, from, to] of [[a, ka, me, w.b], [z, kz, w.b, me]]) {
-          const y = Object.assign({}, c); delete y.elf; delete y.box;
-          await T.put('out:' + from + ':' + k, 1); await T.put('in:' + to + ':' + k, y); await T.put('own:' + k, { to, orig: from, at: now, tid: id });
-          rows.push({ at: now, src: id, from, to, name: (await T.get('n:' + to)) || '', card: y });
-        }
-        E.s.push({ b: w.b, lost: ka, got: kz, ln: a.n, gn: z.n, gc: z.club.n }); WE.s.push({ b: me, lost: kz, got: ka, ln: z.n, gn: a.n, gc: a.club.n });
-        await T.put('elf:' + w.b, WE); if (w.left.length) await T.put(k, w); else await T.delete(k);
-        await T.put('log:' + id, rows); await T.put('mq:' + w.b, 1); await T.put('mq:' + me, 1);
+  // 🧝 the elves mixed up the packs: 3 men of every own-club Christmas pack are swapped 1 for 1 with 3 different owners. It only
+  // pairs people who have both opened one, so nobody waits on someone who never comes; the few still unpaired wait in line
+  // (ew:<time>:<binder>:<card>), and after a day a man goes home. A swap is written like any trade, so no card is copied or lost.
+  //   elf:<binder> = { q: [my elf cards already seen], s: [{ b, lost, got, ln, gn, gc }] }   (their binder, my card they have, their card I have, names, their club)
+  async tElves(me, cards, clubs) {   // one batch per pack (its 3 cards share one time)
+    const S = this.ctx.storage, had = await S.get('elf:' + me), q = new Set((had && had.q) || []), G = new Map();
+    for (const c of cards || []) if (c && c.elf && !c.kind && this.tCid(c) && c.club && Date.now() - Date.parse(c.at) < ELF_MS && !q.has(this.tCid(c))) { if (!G.has(c.at)) G.set(c.at, []); G.get(c.at).push(c); }
+    for (const L of [...G.values()].slice(0, 10)) await S.transaction((T) => this.tElfBatch(T, me, L.slice(0, 3), clubs));
+  }
+  async tElfBatch(T, me, cards, clubs) {
+    if (await T.get('off')) return;
+    const E = (await T.get('elf:' + me)) || { s: [], q: [] }, mine = [...new Set([...cards.map((c) => String(c.club.t)), ...(clubs || []).map(String)])], left = [], now = Date.now(), at = Date.parse(cards[0].at), used = [];
+    for (const c of cards) { const k = this.tCid(c); if (!E.q.includes(k) && !(await T.get('own:' + k))) left.push(c); }
+    if (!left.length) return; E.q.push(...left.map((c) => this.tCid(c)));
+    const line = [], met = new Set(E.s.map((x) => x.b));
+    for (const [k, w] of await T.list({ prefix: 'ew:' })) { if (now - w.at >= ELF_MS || !w.left.length) await T.delete(k); else if (w.b !== me && !w.clubs.some((c) => mine.includes(c))) line.push([k, w]); }   // never your own club's men
+    // the 3 men of one pack always go to 3 different owners; somebody you haven't swapped with yet comes first
+    for (const [k, w] of [...line.filter(([, w]) => !met.has(w.b)), ...line.filter(([, w]) => met.has(w.b))]) {
+      if (!left.length) break; if (used.includes(w.b) || (w.used || []).includes(me)) continue;
+      const a = left.shift(), z = w.left.shift(), ka = this.tCid(a), kz = this.tCid(z), id = 'elf-' + ka, WE = await T.get('elf:' + w.b), rows = [];
+      for (const [c, k, from, to] of [[a, ka, me, w.b], [z, kz, w.b, me]]) {
+        const y = Object.assign({}, c); delete y.elf; delete y.box;
+        await T.put('out:' + from + ':' + k, 1); await T.put('in:' + to + ':' + k, y); await T.put('own:' + k, { to, orig: from, at: now, tid: id });
+        rows.push({ at: now, src: id, from, to, name: (await T.get('n:' + to)) || '', card: y });
       }
-      await T.put('elf:' + me, E); if (left.length) await T.put('ew:' + String(now).padStart(14, '0') + ':' + me, { b: me, at: E.at, clubs: mine, left });
-    });
+      E.s.push({ b: w.b, lost: ka, got: kz, ln: a.n, gn: z.n, gc: z.club.n }); WE.s.push({ b: me, lost: kz, got: ka, ln: z.n, gn: a.n, gc: a.club.n });
+      used.push(w.b); w.used = (w.used || []).concat(me);
+      await T.put('elf:' + w.b, WE); if (w.left.length) await T.put(k, w); else await T.delete(k);
+      await T.put('log:' + id, rows); await T.put('mq:' + w.b, 1); await T.put('mq:' + me, 1);
+    }
+    await T.put('elf:' + me, E); if (left.length) await T.put('ew:' + String(now).padStart(14, '0') + ':' + me + ':' + this.tCid(cards[0]), { b: me, at, clubs: mine, left, used });
   }
   async tElfView(me, S) {   // my swaps as they stand: st 'open' (we still have each other's man), 'home' (mine is back) or 'moved'
     const E = await S.get('elf:' + me); if (!E) return null; const s = [], names = {};
     for (const x of E.s) { const L = await S.get('own:' + x.lost), G = await S.get('own:' + x.got); names[x.b] = (await S.get('n:' + x.b)) || 'The owner of ' + x.gc;
       s.push(Object.assign({}, x, { st: L && L.to === me ? 'home' : L && L.to === x.b && G && G.to === me ? 'open' : 'moved', lc: (await S.get('in:' + x.b + ':' + x.lost)) || null, gcd: (await S.get('in:' + me + ':' + x.got)) || null })); }
-    return { at: E.at, club: E.club, s, names };
+    return { s: s.reverse(), names };
   }
   // 🧩 who has which man: a small list of every binder's player cards, asked from the bot at most every 10 minutes and only when
   // somebody looks. Trades made since then are put right from own:, so a traded card always shows with its new owner.
