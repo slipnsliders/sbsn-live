@@ -124,6 +124,7 @@ const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
 const G_CUT = 8000;   // 🎁 Up for grabs: the cut-in (ms) before the cards show
 const G_SPARE = 3, G_WAIT = 8000;   // 🔄 redraws: spare cards kept ready of each kind (SBSN Booth, the rest), and the wait between two redraws (ms)
+const ELF_PACK = 6;   // 🧝 the most elf cards one pack can bring (the bot picks how many: CARDS_ELF_N, CARDS_ELF_MIX)
 const ELF_MS = 864e5;   // 🧝 how long an elf card waits for a partner before he goes home (docs/cards/trades.mjs has the same)
 export class SbsnLive extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.v = null; this.at = 0; this.seen = new Map(); this.rx = []; this.seq = 0; this.vote = null; this.lim = new Map(); this.booth = null; this.lines = []; this.lseq = 0; this.skip = null; this.chat = null; this.cseq = 0; this.names = new Map(); this.driver = null; this.mods = null; this.cdel = []; this.picks = new Map(); this.vkb = new Map(); }
@@ -918,14 +919,14 @@ export class SbsnLive extends DurableObject {
     for (const [k, c] of M) if (c.elf) { const y = Object.assign({}, c); delete y.elf; if (Date.now() - Date.parse(c.at) < ELF_MS && !(await S.get('own:' + k))) y.limbo = 1; M.set(k, y); }
     return M;
   }
-  // 🧝 the elves mixed up the packs: 3 men of every own-club Christmas pack are swapped 1 for 1 with 3 different owners. It only
+  // 🧝 the elves mixed up the packs: a few men of every own-club Christmas pack are swapped 1 for 1 with as many different owners. It only
   // pairs people who have both opened one, so nobody waits on someone who never comes; the few still unpaired wait in line
   // (ew:<time>:<binder>:<card>), and after a day a man goes home. A swap is written like any trade, so no card is copied or lost.
   //   elf:<binder> = { q: [my elf cards already seen], s: [{ b, lost, got, ln, gn, gc }] }   (their binder, my card they have, their card I have, names, their club)
-  async tElves(me, cards, clubs) {   // one batch per pack (its 3 cards share one time)
+  async tElves(me, cards, clubs) {   // one batch per pack (its elf cards share one time)
     const S = this.ctx.storage, had = await S.get('elf:' + me), q = new Set((had && had.q) || []), G = new Map();
     for (const c of cards || []) if (c && c.elf && !c.kind && this.tCid(c) && c.club && Date.now() - Date.parse(c.at) < ELF_MS && !q.has(this.tCid(c))) { if (!G.has(c.at)) G.set(c.at, []); G.get(c.at).push(c); }
-    for (const L of [...G.values()].slice(0, 10)) await S.transaction((T) => this.tElfBatch(T, me, L.slice(0, 3), clubs));
+    for (const L of [...G.values()].slice(0, 10)) await S.transaction((T) => this.tElfBatch(T, me, L.slice(0, ELF_PACK), clubs));
   }
   async tElfBatch(T, me, cards, clubs) {
     if (await T.get('off')) return;
@@ -934,7 +935,7 @@ export class SbsnLive extends DurableObject {
     if (!left.length) return; E.q.push(...left.map((c) => this.tCid(c)));
     const line = [], met = new Set(E.s.map((x) => x.b));
     for (const [k, w] of await T.list({ prefix: 'ew:' })) { if (now - w.at >= ELF_MS || !w.left.length) await T.delete(k); else if (w.b !== me && !w.clubs.some((c) => mine.includes(c))) line.push([k, w]); }   // never your own club's men
-    // the 3 men of one pack always go to 3 different owners; somebody you haven't swapped with yet comes first
+    // the men of one pack always go to different owners; somebody you haven't swapped with yet comes first
     for (const [k, w] of [...line.filter(([, w]) => !met.has(w.b)), ...line.filter(([, w]) => met.has(w.b))]) {
       if (!left.length) break; if (used.includes(w.b) || (w.used || []).includes(me)) continue;
       const a = left.shift(), z = w.left.shift(), ka = this.tCid(a), kz = this.tCid(z), id = 'elf-' + ka, WE = await T.get('elf:' + w.b), rows = [];
@@ -1106,7 +1107,7 @@ export class SbsnLive extends DurableObject {
       return J({ ok: true, me, clubs: A.clubs || [], name: (await S.get('n:' + me)) || '', cards: [...M].map(([k, c]) => Object.assign({}, c, { cid: k, no: this.tNo(c) || undefined })), cap: this.tCap(B), up, hide: !!(await S.get('hide:' + me)), elves: await this.tElfView(me, S), offers: O, names });
     };
     if (o.do === 'elves') {   // 🧝 the Rip page, right after your own Christmas pack (cards + the bot's signature), or later (cards read from the binder)
-      const C = Array.isArray(o.cards) ? o.cards.slice(0, 3) : null, sig = C ? await this.tBot('/cards/trade', { do: 'elfsig', b: me, cards: C, sig: String(o.sig || '').slice(0, 64) }) : null;
+      const C = Array.isArray(o.cards) ? o.cards.slice(0, ELF_PACK) : null, sig = C ? await this.tBot('/cards/trade', { do: 'elfsig', b: me, cards: C, sig: String(o.sig || '').slice(0, 64) }) : null;
       if (sig && sig.ok) await this.tElves(me, C, A.clubs); else { const B = await base(); if (!B) return no(BUSY); await this.tElves(me, B.cards, A.clubs); }
       const v = await this.tElfView(me, S); await this.tFlush(); return J({ ok: true, elves: v });
     }
