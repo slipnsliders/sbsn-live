@@ -46,6 +46,7 @@
                                          { mk, do:'del', id, r } = Slip's mod key: remove any post or reply.
      GET  /rips                          🃏 Rip Party feed (Dec 23): the latest finished packs, big pulls, cards people show off, party
                                          totals, the Pull of the Party vote (cached 4 s)
+     GET  /rips?n=60                     the same with the newest 60 packs instead of 12, for the Rip Dashboard (cached 20 s)
      POST /rips { do:'pull', b, cards:[card ids], src }   a pack is all flipped: checked against that binder before it shows
      POST /rips { do:'rx', v, id, e }    🔥 / 😱 on a pull     POST /rips { do:'vote', v, id }   Pull of the Party
      POST /rips { do:'me'|'set'|'show', e, k, on, x, c, line }   show my pulls on SBSN or not, my name, show off one card
@@ -1215,6 +1216,11 @@ export class SbsnLive extends DurableObject {
     if (L.length < 3) L = L.concat([...(await S.list({ prefix: 'p:' })).values()].filter((p) => !L.some((x) => x.id === p.id)).sort((a, b) => RIP_RANK(b.cards[0]) - RIP_RANK(a.cards[0]) || a.at - b.at).slice(0, 6 - L.length).map((p) => ({ id: p.id, b: p.b, at: p.at, card: p.cards[0] })));
     if (L.length >= 2) await S.put('vc', L); return L;
   }
+  async ripMany() {   // the newest 60 packs, owners who turned their pulls off left out (smallball.club/rips/)
+    const S = this.ctx.storage, F = await this.ripNames(), sets = {}, out = [];
+    for (const x of (await S.list({ prefix: 'p:', reverse: true, limit: 60 })).values()) { const s = sets[x.b] = sets[x.b] || (await S.get('s:' + x.b)) || {}; if (!s.off) out.push(Object.assign({}, x, { who: s.name || F[x.b] || 'A collector' })); }
+    return out;
+  }
   async ripOut() {
     const S = this.ctx.storage, now = Date.now(); if (this.ripV && now - this.ripV.now < 3000) return this.ripV;
     if (await S.get('off')) return { ok: true, off: true, now, packs: [], big: [], show: [], tot: null, vote: null };
@@ -1229,7 +1235,10 @@ export class SbsnLive extends DurableObject {
   }
   async rips(req) {
     const S = this.ctx.storage, now = Date.now(), ip = req.headers.get('x-ip') || '?', J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json' } }), no = (error, st) => J({ ok: false, error }, st || 200);
-    if (req.method !== 'POST') { await this.ripFlush(); return J(await this.ripOut()); }
+    if (req.method !== 'POST') {
+      await this.ripFlush(); const o = await this.ripOut(); if (o.off || !new URL(req.url).searchParams.has('n')) return J(o);
+      return J(Object.assign({}, o, { packs: await this.ripMany() }));
+    }
     let o = null; try { o = await req.json(); } catch (_) {}
     if (!o || typeof o !== 'object') return no('Bad request.', 400);
     if (!this.limit('ri:' + ip, 90, 60000)) return no('Slow down a little.', 429);
@@ -1569,8 +1578,8 @@ export default {
         const r = await stub.fetch('https://relay/rips', { method: 'POST', headers: { 'x-ip': req.headers.get('cf-connecting-ip') || '?' }, body: (await req.text()).slice(0, 2048) });
         return out(await r.text(), r.status, { 'cache-control': 'no-store' });
       }
-      const cache = caches.default, ck = new Request(url.origin + '/rips'), hit = await cache.match(ck); if (hit) return hit;
-      const r = await stub.fetch('https://relay/rips'), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=4' });
+      const many = url.searchParams.has('n') ? '?n=60' : '', cache = caches.default, ck = new Request(url.origin + '/rips' + many), hit = await cache.match(ck); if (hit) return hit;
+      const r = await stub.fetch('https://relay/rips' + many), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=' + (many ? 20 : 4) });
       if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
       return res;
     }
