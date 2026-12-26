@@ -53,3 +53,14 @@ Updating later: the button made a copy of this folder in Slip's GitHub; change `
   `{ down }` to the bot's `/sbsn/want` over the BOT binding: one alert per drop and one when it's back (within 3 hours).
 - The bot sends it to the one SB Alerts address set on smallball.club/cards/fixes/ (admin key), by email if no phone takes it,
   and to Discord during the Rip Party only. Test: `node tools/stream-down-test.mjs` in smallball-tools.
+
+## 📺 /shelf: the Rip Break shelf
+
+Cards SBSN rips on the air wait here until an owner claims them (page: smallball.club/claim, screen: smallball.club/cards/ripbreak/).
+
+- `GET /shelf`: the cards, how many are left, and whether new ones are about to open.
+- `POST /shelf { do: 'me' | 'tap', e, k, m }`: signed-in owners. First tap gets the card, one claim per owner per pack.
+- `POST /shelf { air, do: 'rip' | 'open' | 'set', every, force, off }`: On Air only, with its key.
+
+Six spots. A new pack needs three free spots and 90 minutes since the last one. A card nobody claims in 24 hours comes back in a later pack.
+Nothing is ripped until `CARDS_ONAIR_ON` is on in the Discord bot. Test: `tools/shelf-test.mjs` in smallball-tools, which keeps a copy of `worker.js`.
