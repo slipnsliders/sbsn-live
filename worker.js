@@ -58,6 +58,9 @@
      POST /grabs { do:'me'|'tap'|'redraw'|'dogcode', e, k, m }   signed-in owners: my claim, claim card number m (first tap has it), swap card number m
                                          for another one (once per person in 12 hours), my code for the Hot Dog Shower card
      POST /grabs { mk | key, do:'set'|'now'|'stat', off, every, cap }   Slip: pause, change the timing, bring the next chase card now
+     GET  /shelf                         📺 the Rip Break shelf (Dec 26): the SBSN On Air cards waiting to be claimed
+     POST /shelf { do:'me'|'tap', e, k, m }   signed-in owners: may I claim, claim card number m
+     POST /shelf { air, do:'rip'|'open'|'set', every, force, off }   On Air (SBSN_KEY): rip a pack onto the shelf if there's room, show it, pause
      POST /grabs { air, do:'dog'|'code', user, code }   On Air (SBSN_KEY): somebody bought a Hawt dog / typed !dogcard CODE
      POST /room { do:'line', v, g, who, text, ck, k }   the booth's line (text only); GET /room?...&l=<lseq> answers ln: lines after lseq
 
@@ -124,6 +127,7 @@ const vDay = (t) => new Date(t).toISOString().slice(0, 10);
 
 const G_CUT = 8000;   // 🎁 Up for grabs: the cut-in (ms) before the cards show
 const G_SPARE = 3, G_WAIT = 8000;   // 🔄 redraws: spare cards kept ready of each kind (SBSN Booth, the rest), and the wait between two redraws (ms)
+const H_SPOTS = 6, H_ROOM = 3, H_EVERY = 90, H_STAY = 24 * 3600e3, H_SHOW = 3 * 60000, H_CHASE = 20 * 3600e3, H_HIDE = 90000;   // 📺 the Rip Break shelf: spots; free spots a new pack needs; minutes between packs; how long a card waits for an owner; how long a claimed card keeps its spot; time between two chase cards; a new pack opens by itself after this if On Air never says so
 const ELF_PACK = 6;   // 🧝 the most elf cards one pack can bring (the bot picks how many: CARDS_ELF_N, CARDS_ELF_MIX)
 const ELF_MS = 864e5;   // 🧝 how long an elf card waits for a partner before he goes home (docs/cards/trades.mjs has the same)
 export class SbsnLive extends DurableObject {
@@ -1036,9 +1040,9 @@ export class SbsnLive extends DurableObject {
     if (X.c && X.c.kind === 'gift') return { ok: true, id: k, gift: true, now: Date.now(), rx: ((await S.get('rx:' + k)) || { n: {} }).n };   // surprise cards: reactions only
     const H = X.hist, P = H.pull, names = {}, ev = [];
     const who = async (b) => { if (!b || /^0+$/.test(b) || b === 'retired') return null; if (!(b in names)) { let n = ''; if (!(await S.get('hide:' + b))) { try { const j = await (await this.ripStub('rips').fetch('https://relay/ripname?b=' + b)).json(); n = j.off ? '' : (await S.get('n:' + b)) || j.name || 'Collector'; } catch (_) { n = (await S.get('n:' + b)) || 'Collector'; } } names[b] = n; } return names[b]; };
-    if (P) ev.push({ t: /^(grabs:|hot dog)/.test(P.src) ? 'made' : 'pull', at: P.at, src: String(P.src || '').split(':')[0], who: await who(P.who) });
-    const seen = new Set(); for (const r of H.rows || []) { const g = /^(grab|hot dog)/.test(r.src || ''), e = /^elf/.test(r.src || ''); seen.add(r.at); ev.push({ t: g ? 'grab' : e ? 'elf' : 'trade', at: r.at, from: g ? undefined : await who(r.from), who: await who(r.to) }); }
-    if (X.own && !seen.has(X.own.at) && X.own.to !== 'retired') ev.push({ t: /^(grab|hot dog)/.test(X.own.tid || '') ? 'grab' : /^elf/.test(X.own.tid || '') ? 'elf' : 'trade', at: X.own.at, who: await who(X.own.to) });   // a move the bot hasn't written down yet
+    if (P) ev.push({ t: /^(grabs:|onair:|hot dog)/.test(P.src) ? 'made' : 'pull', at: P.at, src: String(P.src || '').split(':')[0], who: await who(P.who) });
+    const seen = new Set(); for (const r of H.rows || []) { const g = /^(grab|on air|hot dog)/.test(r.src || ''), e = /^elf/.test(r.src || ''); seen.add(r.at); ev.push({ t: g ? 'grab' : e ? 'elf' : 'trade', at: r.at, from: g ? undefined : await who(r.from), who: await who(r.to) }); }
+    if (X.own && !seen.has(X.own.at) && X.own.to !== 'retired') ev.push({ t: /^(grab|on air|hot dog)/.test(X.own.tid || '') ? 'grab' : /^elf/.test(X.own.tid || '') ? 'elf' : 'trade', at: X.own.at, who: await who(X.own.to) });   // a move the bot hasn't written down yet
     if (X.gone) ev.push({ t: 'gone', at: X.own.at });
     ev.sort((a, b) => a.at - b.at);
     const L = X.who ? await S.get('l:' + k) : null, up = !!(L && L.who === X.who), n = X.who ? await who(X.who) : null, shy = !!(X.who && await S.get('hide:' + X.who)), R = await S.get('rx:' + k), posts = [], pn = {};
@@ -1555,6 +1559,74 @@ export class SbsnLive extends DurableObject {
     if (!why) await this.gSend();
     return why ? no(why) : J(await mine());
   }
+  // 📺 /shelf (its own object, "shelf"): the Rip Break shelf (Benton, Dec 26: "Rip Break should rip packs that then sit in a claimable
+  // spot. Exclusives from SBSN."). On Air asks for a pack between games (do:'rip'); the bot makes SBSN On Air cards for the free spots
+  // (edition 'onair', its own switch CARDS_ONAIR_ON) and they wait here until somebody claims them. First tap has it. One claim per
+  // owner per pack ripped: whoever claimed waits for the next Rip Break. A pack needs H_ROOM free spots and H_EVERY minutes since the
+  // last one, so there's never a flood. A card nobody claimed in H_STAY goes to a later pack. A chase card at most once in H_CHASE,
+  // because Golds count against everybody's weekly number.
+  //   spots = [{ card, no, at, open, got: { b, c, ip, who, at } } | null] x 6     no = the last pack     last = when it was ripped
+  //   mk = { id, n, chase } the pack the bot is being asked for (same id, same cards)     back = cards that left the shelf unclaimed
+  //   wins = [{ b, c, ip, no, at }] claims from the last pack     set = { off }     aw:<key> = a card on its way to a binder (gSend)
+  hFree(L, now) { return L.map((x, i) => i).filter((i) => !L[i] || L[i].got || now - L[i].at > H_STAY); }
+  async hSpots(T) { const L = (await T.get('spots')) || []; return Array.from({ length: H_SPOTS }, (_, i) => L[i] || null); }
+  hRip(o) { if (!this.hT) this.hT = this.hRip1(o).finally(() => { this.hT = null; }); return this.hT; }   // one at a time
+  async hRip1(o) {
+    const S = this.ctx.storage, now = Date.now(), set = (await S.get('set')) || {}, no = (await S.get('no')) || 0, last = (await S.get('last')) || 0; if (set.off) return { st: 'off' };
+    const wait = last + Math.max(20, Math.min(1440, Number(o.every) || H_EVERY)) * 60000; if (!o.force && now < wait) return { st: 'wait', next: wait };
+    const free = this.hFree(await this.hSpots(S), now).length; if (free < H_ROOM) return { st: 'full' };
+    const back = (await S.get('back')) || []; let mk = await S.get('mk'), add = [];
+    if (mk && mk.n > free) { mk = null; }   // never more cards than spots
+    if (!mk && back.length < free) { mk = { id: 'r' + now.toString(36), n: free - back.length, chase: now - ((await S.get('chase')) || 0) > H_CHASE }; await S.put('mk', mk); }
+    if (mk) {
+      const r = await this.tBot('/cards/trade', { do: 'onair', id: mk.id, n: mk.n, chase: mk.chase });
+      if (!r || !r.ok || !Array.isArray(r.cards)) return { st: r && r.error === 'off' ? 'off' : 'busy' };
+      add = r.cards.filter((c) => this.tCid(c)); if (!add.length) return { st: 'busy' };
+    }
+    return S.transaction(async (T) => {
+      const at = Date.now(), L = await this.hSpots(T), F = this.hFree(L, at), pile = (await T.get('back')) || [], put = add.concat(pile.splice(0, Math.max(0, F.length - add.length))).slice(0, F.length);
+      for (const i of F) { if (L[i] && !L[i].got) pile.push(L[i].card); L[i] = null; }
+      put.forEach((card, j) => { L[F[j]] = { card, no: no + 1, at, open: at + H_HIDE }; });
+      await T.put('spots', L); await T.put('back', pile.slice(-120)); await T.put('no', no + 1); await T.put('last', at); await T.put('wins', []); if (mk) { if (mk.chase) await T.put('chase', at); await T.delete('mk'); }
+      return { st: 'new', no: no + 1 };
+    });
+  }
+  async hOut(air) {   // what everybody sees; On Air also gets the new pack before it's open
+    const S = this.ctx.storage, now = Date.now(), L = await this.hSpots(S), set = (await S.get('set')) || {}, no = (await S.get('no')) || 0;
+    const cards = set.off && !air ? [] : L.map((x, i) => (x && (x.got ? now - x.got.at < H_SHOW : now - x.at < H_STAY) ? { i, x } : null)).filter((y) => y && (air || now >= y.x.open));
+    return { ok: true, now, off: !!set.off, no, last: (await S.get('last')) || 0, soon: L.some((x) => x && now < x.open), left: cards.filter((y) => !y.x.got).length, cards: cards.map(({ i, x }) => ({ i, no: x.no, at: x.at, card: this.ripSlim(x.card), got: x.got ? { who: x.got.who, at: x.got.at } : null })) };
+  }
+  async shelf(req) {
+    const S = this.ctx.storage, now = Date.now(), ip = req.headers.get('x-ip') || '?', J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json' } }), no = (error, st) => J({ ok: false, error }, st || 200);
+    if (req.method !== 'POST') { await this.gSend(); return J(await this.hOut()); }
+    let o = null; try { o = await req.json(); } catch (_) {}
+    if (!o || typeof o !== 'object') return no('Bad request.', 400);
+    if (req.headers.get('x-air') === '1') {   // On Air, with its key (checked at the door)
+      if (o.do === 'rip') { const r = await this.hRip(o); return J(Object.assign(await this.hOut(true), r)); }
+      if (o.do === 'open') { await S.transaction(async (T) => { const L = await this.hSpots(T), t = Date.now(); for (const x of L) if (x && x.open > t) x.open = t; await T.put('spots', L); }); return J(await this.hOut(true)); }
+      if (o.do === 'set') { await S.put('set', { off: !!o.off }); return J(await this.hOut(true)); }
+      return no('Unknown action.', 400);
+    }
+    if (!this.limit('hi:' + ip, 60, 60000)) return no('Slow down a little.', 429);
+    if (!['me', 'tap'].includes(o.do)) return no('Unknown action.', 400);
+    const A = await this.pmAuth(o, true); if (A.err) return J({ ok: false, error: A.err, out: !!A.out });
+    const me = (await sha('cards|' + A.e)).slice(0, 12), clubs = A.clubs || [];
+    const mine = async () => { const L = await this.hSpots(S), W = (await S.get('wins')) || [], x = L.find((y) => y && y.got && y.got.b === me && now - y.got.at < H_SHOW); return { ok: true, clubs: clubs.length, mine: clubs.slice(0, 20), used: W.some((w) => this.gSame(me, clubs, w)), i: x ? L.indexOf(x) : -1, card: x ? this.ripSlim(x.card) : null, way: [...(await S.list({ prefix: 'aw:' })).values()].some((a) => a.b === me) }; };
+    if (o.do === 'me') return J(await mine());
+    if (!clubs.length) return no('These cards are for SmallBall owners. Pick your club first.');
+    const who = await Promise.race([this.gName(me, clubs[0]), new Promise((r) => setTimeout(() => r('A collector'), 1200))]);
+    const why = await S.transaction(async (T) => {   // the first tap has it: read and written in one go, so two people never get the same card
+      const L = await this.hSpots(T), t = Date.now(), set = (await T.get('set')) || {}, x = L.find((y) => y && String(y.card.mint) === String(o.m));
+      if (set.off) return 'The shelf is closed right now.'; if (!x || t < x.open || (!x.got && t - x.at > H_STAY)) return 'That card isn\'t up any more. Pick another one.';
+      if (x.got) return x.got.b === me ? '' : 'Somebody was just quicker: ' + x.got.who + ' claimed that one. Pick another card!';
+      const W = (await T.get('wins')) || []; if (W.some((w) => this.gSame(me, clubs, w))) return 'You already claimed a card from this shelf. You can claim again after the next Rip Break.';
+      if (new Set(W.filter((w) => w.ip === ip).map((w) => w.b)).size >= 2) return 'Two people at your place already claimed one. You can claim again after the next Rip Break.';
+      x.got = { b: me, ip, who, at: t }; W.push({ b: me, c: clubs, ip, at: t }); await T.put('spots', L); await T.put('wins', W);
+      await T.put('aw:' + this.tCid(x.card), { b: me, card: x.card, src: 'on air ' + x.no, at: t }); return '';
+    });
+    if (!why) await this.gSend();
+    return why ? no(why) : J(await mine());
+  }
   async award(req) {   // 🎁 trade object, reached only from inside this relay: a brand-new card goes into a binder, exactly once
     const o = await req.json(), c = o.card, k = this.tCid(c), to = String(o.to || ''), J = (x) => new Response(JSON.stringify(x), { headers: { 'content-type': 'application/json' } }); if (!k || !/^[0-9a-f]{12}$/.test(to)) return J({ ok: false });
     await this.ctx.storage.transaction(async (T) => {
@@ -1589,6 +1661,7 @@ export class SbsnLive extends DurableObject {
   async fetch(req) {
     if (new URL(req.url).pathname === '/rips') return this.rips(req);
     if (new URL(req.url).pathname === '/grabs') return this.grabs(req);
+    if (new URL(req.url).pathname === '/shelf') return this.shelf(req);
     if (new URL(req.url).pathname === '/award') return this.award(req);
     if (new URL(req.url).pathname === '/ripname') { const q = new URL(req.url).searchParams, b = String(q.get('b') || ''), s = (await this.ctx.storage.get('s:' + b)) || {}; return new Response(JSON.stringify({ off: s.off ? 1 : 0, name: s.off ? '' : s.name || (await this.ripNames())[b] || await this.ripOwn(b, q.get('c')) }), { headers: { 'content-type': 'application/json' } }); }
     if (new URL(req.url).pathname === '/trade') return this.trade(req);
@@ -1686,17 +1759,17 @@ export default {
       if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
       return res;
     }
-    if (url.pathname === '/grabs') {   // 🎁 Up for grabs packs: their own object ("grabs"); the feed is cached 2 s per Cloudflare location
-      const stub = relay(env, 'grabs'); if (!stub) return out({ error: 'The Durable Object binding is missing.' }, 503);
+    if (url.pathname === '/grabs' || url.pathname === '/shelf') {   // 🎁 Up for grabs packs and 📺 the Rip Break shelf: an object each ("grabs", "shelf"); the feed is cached 2 s per Cloudflare location
+      const at = url.pathname, stub = relay(env, at.slice(1)); if (!stub) return out({ error: 'The Durable Object binding is missing.' }, 503);
       if (req.method === 'POST') {
         if (Number(req.headers.get('content-length') || 0) > 2048) return out({ error: 'Too big.' }, 413);
         const body = (await req.text()).slice(0, 2048), secret = env.SBSN_KEY || env.SHARED_SECRET; let o = null; try { o = JSON.parse(body); } catch (_) {}
         const air = !!(o && o.air); if (air && (!secret || o.air !== secret)) return out({ error: 'Wrong key.' }, 403);
-        const r = await stub.fetch('https://relay/grabs', { method: 'POST', headers: { 'x-ip': req.headers.get('cf-connecting-ip') || '?', 'x-air': air ? '1' : '' }, body });
+        const r = await stub.fetch('https://relay' + at, { method: 'POST', headers: { 'x-ip': req.headers.get('cf-connecting-ip') || '?', 'x-air': air ? '1' : '' }, body });
         return out(await r.text(), r.status, { 'cache-control': 'no-store' });
       }
-      const cache = caches.default, ck = new Request(url.origin + '/grabs'), hit = await cache.match(ck); if (hit) return hit;
-      const r = await stub.fetch('https://relay/grabs'), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=2' });
+      const cache = caches.default, ck = new Request(url.origin + at), hit = await cache.match(ck); if (hit) return hit;
+      const r = await stub.fetch('https://relay' + at), res = out(await r.text(), r.status, { 'cache-control': 'public, max-age=2' });
       if (r.ok) ctx.waitUntil(cache.put(ck, res.clone()));
       return res;
     }
